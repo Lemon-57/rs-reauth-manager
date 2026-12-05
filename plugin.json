@@ -3,11 +3,11 @@
   "publisher": "personal",
   "name": "reauth-manager",
   "displayName": "账号重新授权",
-  "version": "0.1.128+host.3.60.1",
+  "version": "0.1.129+host.3.61.0",
   "description": "沿用账号备注及绑定代理重新授权并写回原账号",
   "license": "MIT",
   "engines": {
-    "codex-proxy-rs": ">=3.60.0, <3.61.0"
+    "codex-proxy-rs": ">=3.61.0, <3.62.0"
   },
   "main": "bin/reauth-manager",
   "runtime": "trustedProcess",
