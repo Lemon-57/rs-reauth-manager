@@ -20,7 +20,8 @@ globalThis.window = { codexProxyPlugin: { version: 2, theme: 'dark', request: as
     reads++
     return json({ jobs: [{ ...job, ...(reads > 1 ? { step: 'verify_refresh' } : {}) }], automation: { enabled: false } })
   }
-  if (input.path === 'api/accounts') return json({ accounts: [account] })
+  if (input.path === 'api/accounts-errors') return json({ accounts: [], complete: false })
+  if (input.path === 'api/accounts') return json({ accounts: [account], complete: true })
   if (input.path === 'api/tick') { ticks++; await pendingTick;return { ...json({ error: { message: 'state version conflicts' } }), status: 400 } }
   throw new Error('Unexpected mutation: ' + input.path)
 } } }

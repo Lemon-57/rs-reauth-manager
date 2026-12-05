@@ -152,7 +152,15 @@ pub async fn assign(
     expected: &Value,
     revision: u64,
 ) -> Result<Value, PluginFault> {
-    assign_target(host, id, expected, revision, target(expected), Assignment::Standard).await
+    assign_target(
+        host,
+        id,
+        expected,
+        revision,
+        target(expected),
+        Assignment::Standard,
+    )
+    .await
 }
 
 pub(crate) async fn assign_free_upgrade(
@@ -161,7 +169,15 @@ pub(crate) async fn assign_free_upgrade(
     expected: &Value,
     revision: u64,
 ) -> Result<Value, PluginFault> {
-    assign_target(host, id, expected, revision, Some("GPT Pro"), Assignment::FreeUpgrade).await
+    assign_target(
+        host,
+        id,
+        expected,
+        revision,
+        Some("GPT Pro"),
+        Assignment::FreeUpgrade,
+    )
+    .await
 }
 
 pub(crate) async fn assign_mailshop_free_upgrade(
@@ -243,7 +259,11 @@ async fn assign_target(
     current_ids.sort();
     wanted_ids.sort();
     let mut wanted = expected.clone();
-    let business = !move_only && expected["planType"].as_str().is_some_and(|p| p.trim().eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE));
+    let business = !move_only
+        && expected["planType"].as_str().is_some_and(|p| {
+            p.trim()
+                .eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
+        });
     if business && before["enabled"] != false {
         return Err(fault("团队子类型配置写入前账号未暂停，未修改设置"));
     }
@@ -276,7 +296,11 @@ async fn assign_target(
     admin(
         host,
         "POST",
-        if business { "/api/admin/accounts/update" } else { "/api/admin/accounts/batch-update" },
+        if business {
+            "/api/admin/accounts/update"
+        } else {
+            "/api/admin/accounts/batch-update"
+        },
         Some(update),
     )
     .await
@@ -288,7 +312,8 @@ async fn assign_target(
     let after = detail(host, id).await?;
     let credential_unchanged = if let Some(credential) = credential {
         let renewed = recovery::credential(host, id).await?;
-        renewed.credential_revision == revision && renewed.facts.material == credential.facts.material
+        renewed.credential_revision == revision
+            && renewed.facts.material == credential.facts.material
     } else {
         ready_rt(&after)
     };
@@ -330,13 +355,20 @@ mod tests {
             assert!(free_upgrade(&free, &paid));
             assert!(!free_upgrade(&paid, &paid));
         }
-        for verified in [json!({}), json!({"planType":"free"}), json!({"planType":" "})] {
+        for verified in [
+            json!({}),
+            json!({"planType":"free"}),
+            json!({"planType":" "}),
+        ] {
             assert!(!free_upgrade(&free, &verified));
         }
     }
     #[test]
     fn only_free_in_pro_moves_to_wait() {
-        assert_eq!(target(&json!({"planType":"self_serve_business_prolite","groups":[]})), Some("GPT Pro"));
+        assert_eq!(
+            target(&json!({"planType":"self_serve_business_prolite","groups":[]})),
+            Some("GPT Pro")
+        );
         for plan in ["free", " Free ", "FREE"] {
             assert_eq!(
                 target(&json!({"planType":plan,"groups":[{"id":"p","name":"GPT Pro"}]})),

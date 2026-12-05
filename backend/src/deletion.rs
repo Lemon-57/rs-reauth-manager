@@ -1,7 +1,7 @@
 //! 通过原生管理接口删除所选账号并核对实际移除结果
 use crate::{
+    account_detail_optional, eligible,
     host::{admin, fault},
-    rows,
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde::Deserialize;
@@ -44,17 +44,19 @@ fn response_matches(result: &Value, ids: &[String]) -> bool {
         })
 }
 
+fn exact_eligible_account(account: &Value, id: &str) -> bool {
+    account["id"] == id && eligible(account)
+}
+
 pub async fn remove(host: &HostClient, payload: &[u8]) -> Result<Vec<String>, PluginFault> {
     let ids = ids(payload)?;
-    let before = rows(host).await?;
-    let accounts = before["accounts"]
-        .as_array()
-        .ok_or_else(|| fault("账号目录无效"))?;
-    if ids
-        .iter()
-        .any(|id| !accounts.iter().any(|a| a["id"] == *id))
-    {
-        return Err(fault("所选账号已不存在或不属于插件账号列表，请刷新后重试"));
+    for id in &ids {
+        let account = account_detail_optional(host, id)
+            .await?
+            .ok_or_else(|| fault("所选账号已不存在或不属于插件账号列表，请刷新后重试"))?;
+        if !exact_eligible_account(&account, id) {
+            return Err(fault("所选账号已不存在或不属于插件账号列表，请刷新后重试"));
+        }
     }
     let result = admin(
         host,
@@ -74,16 +76,21 @@ pub async fn remove(host: &HostClient, payload: &[u8]) -> Result<Vec<String>, Pl
             "RS 返回的删除账号或数量不匹配，请刷新核对；不会自动重复删除",
         ));
     }
-    let after = rows(host)
-        .await
-        .map_err(|_| fault("RS 已返回删除成功，但目录回读失败，请刷新核对；不会自动重复删除"))?;
-    if after["accounts"]
-        .as_array()
-        .is_none_or(|accounts| accounts.iter().any(|a| ids.iter().any(|id| a["id"] == *id)))
-    {
-        return Err(fault(
-            "删除已提交，但仍有账号未确认移除，请刷新核对；不会自动重复删除",
-        ));
+    for id in &ids {
+        match account_detail_optional(host, id).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(fault(
+                    "删除已提交，但仍有账号未确认移除，请刷新核对；不会自动重复删除",
+                ));
+            }
+            Err(error) => {
+                return Err(fault(&format!(
+                    "RS 已返回删除成功，但账号详情回读失败，请刷新核对；不会自动重复删除。{}",
+                    error.message
+                )));
+            }
+        }
     }
     Ok(ids)
 }
@@ -125,5 +132,19 @@ mod tests {
         ] {
             assert!(!response_matches(&value, &ids));
         }
+    }
+    #[test]
+    fn detail_check_requires_the_exact_eligible_account() {
+        let account = json!({
+            "id":"acct_one",
+            "provider":"openai",
+            "authenticationKind":"oauth"
+        });
+        assert!(exact_eligible_account(&account, "acct_one"));
+        assert!(!exact_eligible_account(&account, "acct_two"));
+        assert!(!exact_eligible_account(
+            &json!({"id":"acct_one","provider":"openai","authenticationKind":"api_key"}),
+            "acct_one"
+        ));
     }
 }

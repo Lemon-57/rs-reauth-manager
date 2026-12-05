@@ -12,6 +12,24 @@ pub fn supported(expected: &Value) -> bool {
     })
 }
 
+pub fn free_default_profile(expected: &Value) -> Option<(&'static str, Option<u64>, Option<u64>)> {
+    if !expected["planType"]
+        .as_str()
+        .is_some_and(|plan| plan.trim().eq_ignore_ascii_case("free"))
+    {
+        return None;
+    }
+    let email = expected["email"].as_str()?.trim().to_ascii_lowercase();
+    let domain = email.rsplit_once('@')?.1;
+    if domain == "gmx.com" {
+        Some(("GPT Free", None, None))
+    } else if domain == "outlook.com" {
+        Some(("ChatGPT Image", Some(3), Some(1)))
+    } else {
+        None
+    }
+}
+
 pub async fn apply(
     host: &HostClient,
     transport: &Value,
@@ -65,6 +83,57 @@ pub async fn apply(
         .transpose()?;
     let expected = &apply_details(host, transport, id, expected, revision, started_at).await?;
     let Some((concurrency, weight)) = schedule else {
+        if let Some((free_group, free_concurrency, free_weight)) = free_default_profile(expected) {
+            let has_explicit_groups = expected["groups"]
+                .as_array()
+                .is_some_and(|groups| !groups.is_empty());
+            if !has_explicit_groups {
+                let group = crate::grouping::destination(host, free_group).await?;
+                let guard = detail(host, id).await?;
+                require_idle(&guard)?;
+                if settings(&guard) != *expected
+                    || guard["_credentialRevision"].as_u64() != Some(revision)
+                {
+                    return Err(fault("Free 默认分组写入前配置或凭据变化，账号保持暂停"));
+                }
+                let mut update = json!({"accountIds":[id],"groupIds":[group]});
+                if let Some(c) = free_concurrency {
+                    update["concurrencyLimit"] = json!(c);
+                }
+                if let Some(w) = free_weight {
+                    update["weight"] = json!(w);
+                }
+                onboarding::request(host, transport, "/api/admin/accounts/batch-update", update)
+                    .await?;
+                let after = detail(host, id).await?;
+                let saved = recovery::credential(host, id).await?;
+                let mut wanted = expected.clone();
+                if let Some(c) = free_concurrency {
+                    wanted["concurrencyLimit"] = json!(c);
+                }
+                if let Some(w) = free_weight {
+                    wanted["weight"] = json!(w);
+                }
+                let groups = after["groups"].as_array();
+                if !groups.is_some_and(|groups| {
+                    groups.len() == 1
+                        && groups[0]["id"] == group
+                        && groups[0]["name"] == free_group
+                        && groups[0]["enabled"] == true
+                }) {
+                    return Err(fault("Free 默认分组读回未确认，账号保持暂停"));
+                }
+                wanted["groups"] = after["groups"].clone();
+                if settings(&after) != wanted
+                    || after["_credentialRevision"].as_u64() != Some(revision)
+                    || saved.credential_revision != revision
+                    || saved.facts.material != credential.facts.material
+                {
+                    return Err(fault("Free 默认分组或凭据读回未确认，账号保持暂停"));
+                }
+                return Ok(wanted);
+            }
+        }
         return Ok(expected.clone());
     };
     let group = crate::grouping::destination(host, "GPT Pro").await?;
@@ -126,7 +195,10 @@ pub(crate) async fn apply_details(
     wanted["name"] = expected["email"].clone();
     wanted["manualStartsAt"] = json!(start);
     wanted["manualExpiresAt"] = json!(end);
-    let business = expected["planType"].as_str().is_some_and(|p| p.trim().eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE));
+    let business = expected["planType"].as_str().is_some_and(|p| {
+        p.trim()
+            .eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
+    });
     if business {
         wanted["supplier"] = json!("shannian");
         wanted["concurrencyLimit"] = json!(10);
@@ -150,11 +222,11 @@ pub(crate) async fn apply_details(
         .map(|g| g["id"].clone())
         .collect();
     let update = json!({
-            "accountId":id,"name":wanted["name"],"notes":expected["notes"],"enabled":false,
-            "concurrencyLimit":wanted["concurrencyLimit"],"weight":wanted["weight"],
-            "groupIds":group_ids,"modelAccess":expected["modelAccess"],
-            "supplier":wanted["supplier"],"manualStartsAt":start,"manualExpiresAt":end
-        });
+        "accountId":id,"name":wanted["name"],"notes":expected["notes"],"enabled":false,
+        "concurrencyLimit":wanted["concurrencyLimit"],"weight":wanted["weight"],
+        "groupIds":group_ids,"modelAccess":expected["modelAccess"],
+        "supplier":wanted["supplier"],"manualStartsAt":start,"manualExpiresAt":end
+    });
     if transport.is_object() {
         onboarding::request(host, transport, "/api/admin/accounts/update", update).await?;
     } else {
@@ -182,15 +254,24 @@ fn scheduling(expected: &Value, proof: &Value, batch_id: &str) -> Result<(u64, u
     if !supported(expected) {
         return Err(fault("导入套餐不适用共享权重策略"));
     }
-    if expected["planType"].as_str().is_some_and(|p| p.trim().eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)) {
+    if expected["planType"].as_str().is_some_and(|p| {
+        p.trim()
+            .eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
+    }) {
         return Ok((10, 20));
     }
     let receipt = &proof["importWeight"];
-    let prolite = expected["planType"].as_str().is_some_and(|p| p.trim().eq_ignore_ascii_case("prolite"));
+    let prolite = expected["planType"]
+        .as_str()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("prolite"));
     if !prolite && receipt["batchId"] != batch_id {
         return Err(fault("Pro 导入批次权重回执不一致，账号保持暂停"));
     }
-    let (sequence, start) = if prolite { ("prolite", 100u64) } else { ("pro", 50u64) };
+    let (sequence, start) = if prolite {
+        ("prolite", 100u64)
+    } else {
+        ("pro", 50u64)
+    };
     let start = if prolite && receipt["sequence"] == "legacy" && receipt["start"] == 100 {
         100
     } else if receipt["sequence"] == sequence && receipt["start"].as_u64() == Some(start) {
@@ -207,7 +288,8 @@ fn scheduling(expected: &Value, proof: &Value, batch_id: &str) -> Result<(u64, u
                 && ordinal.is_some_and(|n| *w == (start + 1).saturating_sub(n).max(1))
         })
         .ok_or_else(|| fault("每日共享权重回执无效，账号保持暂停"))?;
-    Ok((20, weight))
+    let concurrency = if prolite { 20 } else { 10 };
+    Ok((concurrency, weight))
 }
 
 #[cfg(test)]
@@ -231,27 +313,38 @@ mod tests {
     #[test]
     fn split_import_plans_require_matching_weight_receipts() {
         let batch_id = "12345678-1234-4234-9234-123456789012";
-        for (plan, sequence, start) in [("pro","pro",50u64),("prolite","prolite",100)] {
+        for (plan, sequence, start, expected_concurrency) in [
+            ("pro", "pro", 50u64, 10u64),
+            ("prolite", "prolite", 100, 20),
+        ] {
             let expected = json!({"planType":plan});
-            for ordinal in [1u64,2,50,100,105] {
-                let weight=(start+1).saturating_sub(ordinal).max(1);
-                let mut receipt=json!({"weight":weight,"ordinal":ordinal,"timezone":"Asia/Shanghai","sequence":sequence,"start":start});
+            for ordinal in [1u64, 2, 50, 100, 105] {
+                let weight = (start + 1).saturating_sub(ordinal).max(1);
+                let mut receipt = json!({"weight":weight,"ordinal":ordinal,"timezone":"Asia/Shanghai","sequence":sequence,"start":start});
                 if plan == "pro" {
                     receipt["batchId"] = json!(batch_id);
                 }
-                assert_eq!(scheduling(&expected,&json!({"importWeight":receipt}),batch_id).unwrap(),(20,weight));
+                assert_eq!(
+                    scheduling(&expected, &json!({"importWeight":receipt}), batch_id).unwrap(),
+                    (expected_concurrency, weight)
+                );
             }
-            let legacy=json!({"weight":99,"ordinal":2,"timezone":"Asia/Shanghai","sequence":"legacy","start":100});
-            assert_eq!(scheduling(&expected,&json!({"importWeight":legacy}),batch_id).ok(),(plan == "prolite").then_some((20,99)));
-            for mut receipt in [json!({}),
+            let legacy = json!({"weight":99,"ordinal":2,"timezone":"Asia/Shanghai","sequence":"legacy","start":100});
+            assert_eq!(
+                scheduling(&expected, &json!({"importWeight":legacy}), batch_id).ok(),
+                (plan == "prolite").then_some((20, 99))
+            );
+            for mut receipt in [
+                json!({}),
                 json!({"weight":start,"ordinal":2,"timezone":"Asia/Shanghai","sequence":sequence,"start":start}),
                 json!({"weight":start,"ordinal":1,"timezone":"UTC","sequence":sequence,"start":start}),
                 json!({"weight":start,"ordinal":0,"timezone":"Asia/Shanghai","sequence":sequence,"start":start}),
-                json!({"weight":start,"ordinal":1,"timezone":"Asia/Shanghai","sequence":"other","start":start})] {
+                json!({"weight":start,"ordinal":1,"timezone":"Asia/Shanghai","sequence":"other","start":start}),
+            ] {
                 if plan == "pro" {
                     receipt["batchId"] = json!(batch_id);
                 }
-                assert!(scheduling(&expected,&json!({"importWeight":receipt}),batch_id).is_err());
+                assert!(scheduling(&expected, &json!({"importWeight":receipt}), batch_id).is_err());
             }
         }
     }
@@ -268,11 +361,35 @@ mod tests {
 
     #[test]
     fn business_uses_fixed_weight_without_receipt() {
-        assert_eq!(scheduling(&json!({"planType":"self_serve_business_prolite"}), &json!({}), "").unwrap(), (10,20));
+        assert_eq!(
+            scheduling(
+                &json!({"planType":"self_serve_business_prolite"}),
+                &json!({}),
+                ""
+            )
+            .unwrap(),
+            (10, 20)
+        );
     }
 
     #[test]
     fn only_exact_pro_and_prolite_subscriptions_use_import_profile() {
+        assert_eq!(
+            free_default_profile(&json!({"planType":"free","email":"foo@gmx.com"})),
+            Some(("GPT Free", None, None))
+        );
+        assert_eq!(
+            free_default_profile(&json!({"planType":"Free","email":"Bar@Outlook.com"})),
+            Some(("ChatGPT Image", Some(3), Some(1)))
+        );
+        assert_eq!(
+            free_default_profile(&json!({"planType":"pro","email":"bar@outlook.com"})),
+            None
+        );
+        assert_eq!(
+            free_default_profile(&json!({"planType":"free","email":"baz@gmail.com"})),
+            None
+        );
         for plan in [
             "pro",
             "Pro",

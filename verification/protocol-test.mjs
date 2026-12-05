@@ -8,7 +8,8 @@ const binary = process.argv[2] || fileURLToPath(new URL(`../backend/target/debug
 const releaseVersion = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8')).version
 const python = process.env.RS_REAUTH_TEST_PYTHON || process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
 const worker = fileURLToPath(new URL('./fake-worker.py', import.meta.url))
-const personalImportConcurrency = 20
+const proImportConcurrency = 10
+const proliteImportConcurrency = 20
 const innerAuthorization = 'https://auth.openai.com/oauth/authorize?' + new URLSearchParams({ response_type: 'code', client_id: 'fixture', redirect_uri: 'http://127.0.0.1:1455/auth/callback', state: 'fixture', code_challenge: 'a'.repeat(43), code_challenge_method: 'S256' })
 const nativeAuthorization = 'https://chatgpt.com/codex/desktop-auth?' + new URLSearchParams({ authorize_url: innerAuthorization, codex_streamlined_login: 'true', no_universal_links: '1' })
 const make = id => ({id,provider:'openai',name:`team+${id}@example.com+workspace3`,email:`${id}@example.com`,authenticationKind:'oauth',userId:'original-user',enabled:id!=='disabled',planType:'team',status:'error',notes:`${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ`,outboundProxyEndpoint:'http://127.0.0.1:21001',accountId:'original-workspace',groups:[{id:'g1',name:'Team'}],weight:3,concurrencyLimit:null,modelAccess:{mode:'all'},hasRefreshToken:true,capacity:{usedSlots:0},errorReason:null})
@@ -162,7 +163,7 @@ async function callback(meta,payload) {
    reply=updateImportDetails(data)
   } else if(url.pathname==='/api/admin/accounts/batch-update') {
    const a=accounts.find(a=>a.id===data.accountIds[0]);assert.equal(a.capacity.usedSlots,0)
-   if(data.concurrencyLimit!==undefined){assert.equal(a.enabled,false);assert.ok(['pro','prolite','self_serve_business_prolite'].includes(a.planType));assert.equal(data.concurrencyLimit,a.planType==='self_serve_business_prolite'?10:personalImportConcurrency);assert.equal(data.weight,a.planType==='self_serve_business_prolite'?20:importWeightProofs.get(a.id).weight);assert.deepEqual(data.groupIds,['gpt-pro']);a.groups=[{id:'gpt-pro',name:'GPT Pro',enabled:true}];if(a.id.includes('group_readback_wrong'))a.groups=[];if(a.id.includes('group_disabled_readback'))a.groups[0].enabled=false;a.concurrencyLimit=data.concurrencyLimit;a.weight=data.weight;if(a.id.includes('readback_wrong'))a.weight=data.weight+1;if(a.id.includes('write_lost'))protectedStatus=503}
+   if(data.concurrencyLimit!==undefined){assert.equal(a.enabled,false);assert.ok(['pro','prolite','self_serve_business_prolite'].includes(a.planType));assert.equal(data.concurrencyLimit,a.planType==='prolite'?proliteImportConcurrency:proImportConcurrency);assert.equal(data.weight,a.planType==='self_serve_business_prolite'?20:importWeightProofs.get(a.id).weight);assert.deepEqual(data.groupIds,['gpt-pro']);a.groups=[{id:'gpt-pro',name:'GPT Pro',enabled:true}];if(a.id.includes('group_readback_wrong'))a.groups=[];if(a.id.includes('group_disabled_readback'))a.groups[0].enabled=false;a.concurrencyLimit=data.concurrencyLimit;a.weight=data.weight;if(a.id.includes('readback_wrong'))a.weight=data.weight+1;if(a.id.includes('write_lost'))protectedStatus=503}
    else {a.enabled=data.enabled;a.status=data.enabled?'normal':'disabled'}
    reply={}
   } else if(url.pathname==='/api/admin/accounts/oauth/complete') {
@@ -284,11 +285,15 @@ async function callback(meta,payload) {
     if(account.id==='team_schedule_write_lost'){status=503;code=50301}
     if(account.id==='team_schedule_wrong_readback')account.weight=2
    } else if(url.pathname==='/api/admin/accounts/batch-update') {
-   assert.deepEqual(Object.keys(data).sort(),['accountIds','enabled']);assert.equal(data.accountIds.length,1)
-   const a=accounts.find(a=>a.id===data.accountIds[0]);assert.equal(a.capacity.usedSlots,0);controls.push([a.id,data.enabled])
-   a.enabled=data.enabled;a.status=data.enabled?'normal':'disabled';dataReply={}
-   if(a.id==='pause_race'&&!data.enabled)revisions.set(a.id,revisions.get(a.id)+1)
-   if(a.id==='resume_lost'&&data.enabled){status=503;code=50301}
+   assert.deepEqual(Object.keys(data).sort(),['accountIds','enabled']);assert.ok(data.accountIds.length>=1&&data.accountIds.length<=100)
+   for(const accountId of data.accountIds) {
+    const a=accounts.find(row=>row.id===accountId);assert.ok(a);assert.equal(a.capacity.usedSlots,0);controls.push([a.id,data.enabled])
+    a.enabled=data.enabled;a.status=data.enabled?'normal':'disabled'
+    if(a.id==='pause_race'&&!data.enabled)revisions.set(a.id,revisions.get(a.id)+1)
+    if(a.id==='resume_lost'&&data.enabled){status=503;code=50301}
+    if(a.id==='enable_proxy_changed'&&data.enabled)a.outboundProxyEndpoint='http://127.0.0.1:29999'
+   }
+   dataReply={}
   } else if(url.pathname==='/api/admin/accounts/oauth/complete') {
    const a=accounts.find(a=>`flow_${a.id}`===data.flowId);assert.equal(a.enabled,false);assert.equal(a.capacity.usedSlots,0)
    assert.deepEqual(Object.keys(data).sort(),data.expectedIdentityRevision===undefined?['callbackUrl','flowId','provider']:['callbackUrl','expectedIdentityRevision','flowId','provider'])
@@ -421,6 +426,7 @@ async function verifyExpiredExistingBindings() {
  }
 }
 async function verifyDurableBatches() {
+ assert.equal((await request('concurrency',{concurrency:1})).status,200)
  const ids=Array.from({length:242},(_,i)=>`bulk${String(i).padStart(4,'0')}`);ids.forEach(add)
  const requestId=randomUUID(), beforeStarts=starts.length
  let result=await submit(ids,requestId);assert.equal(result.status,200);assert.equal(result.value.jobs.filter(j=>j.requestId.startsWith(requestId+':')).length,242)
@@ -435,20 +441,68 @@ async function verifyDurableBatches() {
  check('Restarting or closing the client preserves all 242 pending accounts without replaying authorization')
  await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');let running=(await request('jobs')).value.jobs.filter(j=>j.status==='running');assert.equal(running.length,1);assert.equal(starts.length,beforeStarts+1)
  for(let i=0;i<60&&['queued','running'].includes(job(ids[0]).status);i++){await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');await sleep(60)}
- const first=job(ids[0]);assert.equal(first.status,'success',first.message);assert.equal(starts.length,beforeStarts+1)
- all=(await request('jobs')).value.jobs;assert.equal(all.filter(j=>j.status==='queued').length,241)
- check('The worker promotes only one pending account and completes native OAuth and refresh before starting another')
- await request('cancel',{requestId:requestId+':'+ids[1]});assert.equal((await request('jobs')).value.jobs.find(j=>j.accountId===ids[1]).status,'cancelled')
- await request('cancel',{requestId:null});assert.ok((await request('jobs')).value.jobs.every(j=>!['queued','running'].includes(j.status)));assert.equal(starts.length,beforeStarts+1)
+ const first=job(ids[0]);assert.equal(first.status,'success',first.message);assert.equal(starts.length,beforeStarts+2)
+ all=(await request('jobs')).value.jobs;assert.equal(all.filter(j=>j.status==='queued').length,240);assert.equal(all.filter(j=>j.status==='running').length,1)
+ check('At concurrency 1, finishing one account immediately promotes the next pending account without waiting an extra reconcile interval')
+ await request('cancel',{requestId:requestId+':'+ids[2]});assert.equal((await request('jobs')).value.jobs.find(j=>j.accountId===ids[2]).status,'cancelled')
+ await request('cancel',{requestId:null});assert.ok((await request('jobs')).value.jobs.every(j=>!['queued','running'].includes(j.status)));assert.equal(starts.length,beforeStarts+2)
  check('Cancelling one pending account or the remaining backlog never starts login for cancelled accounts')
  const large=Array.from({length:1001},(_,i)=>`later${String(i).padStart(4,'0')}`), largeRequest=randomUUID()
  result=await submit(large,largeRequest);assert.equal(result.status,200);assert.equal(result.value.jobs.filter(j=>j.requestId.startsWith(largeRequest+':')).length,1001)
  await request('standby',{});await stop();await start();assert.equal((await request('jobs')).value.jobs.filter(j=>j.requestId.startsWith(largeRequest+':')).length,1001)
- assert.equal(starts.length,beforeStarts+1);assert.ok(Buffer.byteLength(JSON.stringify(records.get('queue').value))<=256*1024)
+ assert.equal(starts.length,beforeStarts+2);assert.ok(Buffer.byteLength(JSON.stringify(records.get('queue').value))<=256*1024)
  check('A 1001-account backlog has no 100/1000-count rejection and stays within the unchanged SDK storage budget')
  await request('cancel',{requestId:null});assert.ok((await request('jobs')).value.jobs.every(j=>!['queued','running'].includes(j.status)))
- assert.equal(starts.length,beforeStarts+1)
+ assert.equal(starts.length,beforeStarts+2)
  check('Large cancellation also respects storage bounds, retains recent outcomes and leaves no pending logins')
+ // Verify multi-concurrency promotion, live persistence across restart, continuous reconcile pumping, and graceful standby drain
+ assert.equal((await request('concurrency',{concurrency:0})).status,400)
+ assert.equal((await request('concurrency',{concurrency:17})).status,400)
+ assert.equal((await request('concurrency',{concurrency:4})).value.concurrency,4)
+ await request('standby',{});await stop();await start()
+ assert.equal((await request('jobs')).value.concurrency,4)
+ const multiIds=Array.from({length:7},(_,i)=>`multi${i}`);multiIds.forEach(add)
+ const multiReq=randomUUID(), startsBeforeMulti=starts.length
+ assert.equal((await submit(multiIds,multiReq)).status,200)
+ await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance')
+ let multiRunning=(await request('jobs')).value.jobs.filter(j=>j.requestId.startsWith(multiReq+':')&&j.status==='running')
+ assert.equal(multiRunning.length,4)
+ assert.equal(starts.length,startsBeforeMulti+4)
+ check('Multi-concurrency promotes up to the configured concurrency limit (4) in one tick')
+ // Drain standby refuses while active workers run, stops launching new workers, harvests running ones cleanly, and then succeeds
+ assert.equal((await request('standby',{drain:true})).status,400)
+ for(let i=0;i<80;i++) {
+  await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance')
+  const st=await request('standby',{drain:true})
+  if(st.status===200&&st.value.standby===true)break
+  await sleep(60)
+ }
+ const drainedJobs=(await request('jobs')).value.jobs.filter(j=>j.requestId.startsWith(multiReq+':'))
+ assert.equal(drainedJobs.filter(j=>j.status==='success').length,4)
+ assert.equal(drainedJobs.filter(j=>j.status==='queued').length,3)
+ assert.equal(drainedJobs.filter(j=>j.status==='interrupted').length,0)
+ assert.equal(starts.length,startsBeforeMulti+4)
+ check('Standby drain mode harvests active concurrent workers without starting new ones or interrupting any job')
+ // Restart after clean standby drain, then run ONE production-budget (35s) reconcile call to pump all remaining 3 jobs end-to-end
+ await stop();await start()
+ await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance',35000,40000)
+ const finishedJobs=(await request('jobs')).value.jobs.filter(j=>j.requestId.startsWith(multiReq+':'))
+ assert.equal(finishedJobs.filter(j=>j.status==='success').length,7)
+ assert.equal(finishedJobs.filter(j=>j.status==='queued'||j.status==='running').length,0)
+ assert.equal(starts.length,startsBeforeMulti+7)
+ check('Production-budget maintenance call pumps remaining concurrent batch end-to-end without waiting 30s between jobs')
+ // Imports must remain strictly serial (1 running at a time) even with concurrency = 4
+ accounts.length = 0
+ const impReq=randomUUID()
+ const impLine=[0,1,2].map(i=>`serial_imp_${i}@example.com----fixture-password----GEZDGNBVGY3TQOJQ`).join('\n')
+ const impRes=await request('import-line',{requestId:impReq,line:impLine,groupIds:[]})
+ assert.equal(impRes.status,200,JSON.stringify(impRes.value))
+ await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance')
+ const impRows=(await request('jobs')).value.jobs.filter(j=>j.requestId.startsWith(impReq+':'))
+ assert.equal(impRows.filter(j=>j.status==='running').length,1)
+ assert.equal(impRows.filter(j=>j.status==='queued').length,2)
+ await request('cancel',{requestId:null})
+ check('Import batches remain strictly serial (1 at a time) even when reauth concurrency > 1')
 }
 async function verifyRtDiagnostics() {
  const accountIds=[...rtDiagnosticReplies.keys()]
@@ -489,6 +543,7 @@ async function verifyRtDiagnostics() {
 }
 
 async function verifyQueuedImports() {
+ assert.equal((await request('concurrency',{concurrency:1})).status,200)
  const input = (id, hasRT = false) => `${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ${hasRT ? '----fixture-provided-rt' : ''}`
  const readJobs = async () => (await request('jobs')).value.jobs
  const counts = () => [starts.length, completes.length, providedImports.length, rtReplacements.length]
@@ -536,12 +591,14 @@ async function verifyQueuedImports() {
 
  const same = add('queue_same_account')
  await submit([same.id])
+ const sameAuthId = job(same.id).requestId
  assert.equal(job(same.id).status,'running')
  const sameRequest = randomUUID(), replaces = rtReplacements.length
  response=await request('import-line',{requestId:sameRequest,line:input(same.id,true),groupIds:[]})
  assert.equal(response.status,200);assert.equal(response.value.jobs.find(row=>row.requestId===sameRequest+':import').status,'queued')
- assert.equal((await finish(same.id)).status,'success')
+ await finish(same.id)
  await tick()
+ assert.equal((await readJobs()).find(row=>row.requestId===sameAuthId).status,'success')
  const stale=(await readJobs()).find(row=>row.requestId===sameRequest+':import')
  assert.equal(stale.status,'review');assert.match(stale.message,/凭据版本已变化/);assert.equal(rtReplacements.length,replaces)
  check('An RT update queued behind authorization cannot overwrite the newer credential revision')
@@ -860,7 +917,9 @@ try {
  } else if(process.env.RS_REAUTH_TEST_CASE==='expired-existing-bindings') {
   await verifyExpiredExistingBindings();await stop();console.log(`Verified ${passed} expired existing-account native OAuth scenarios`)
  } else {
- const reg=JSON.parse((await call('management.register',{},Buffer.alloc(0),'registration')).payload.toString());assert.equal(reg.routes.length,14)
+ const reg=JSON.parse((await call('management.register',{},Buffer.alloc(0),'registration')).payload.toString());assert.equal(reg.routes.length,17)
+ assert.ok(reg.routes.some(route=>route.method==='POST'&&route.path==='api/enable'))
+ assert.ok(reg.routes.some(route=>route.method==='POST'&&route.path==='api/concurrency'))
  assert.deepEqual((await request('runtime-check',{})).value,{ready:true});assert.equal(starts.length,0);check('Runtime preflight never starts authorization')
  for(const id of ['new_mailbox_import','rt_mailbox_import']) {
   const requestId=randomUUID(),notes=id+'@example.com----fixture-password----mail-password!----GEZDGNBVGY3TQOJQ',line=notes+(id.startsWith('rt_')?'----fixture-provided-rt':'')
@@ -898,8 +957,8 @@ try {
   for(let i=0;i<80&&['queued','running'].includes(done.status);i++){await tick();await sleep(60);done=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')}
   const a=accounts.find(a=>a.id===id),failed=/shared|proof_unavailable|write_lost|readback_wrong|group_missing|group_disabled|group_duplicate/.test(id)
   assert.equal(done.status,failed?'review':'success',done.message);assert.equal(a.enabled,!failed)
-  if(id.includes('prolite')&&!failed){assert.equal(a.concurrencyLimit,personalImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?99:100);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
-  if(id.includes('profile_pro')&&!failed){assert.equal(a.concurrencyLimit,personalImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?49:50);assert.deepEqual(a.groups,[{id:'gpt-pro',name:'GPT Pro',enabled:true}])}
+  if(id.includes('prolite')&&!failed){assert.equal(a.concurrencyLimit,proliteImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?99:100);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
+  if(id.includes('profile_pro')&&!failed){assert.equal(a.concurrencyLimit,proImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?49:50);assert.deepEqual(a.groups,[{id:'gpt-pro',name:'GPT Pro',enabled:true}])}
   if(id.includes('business_sku')&&!failed){assert.equal(a.planType,'self_serve_business_prolite');assert.deepEqual([a.concurrencyLimit,a.weight],[10,20]);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
   if(id==='rt_profile_plus'){assert.equal(a.concurrencyLimit,7);assert.equal(a.weight,4);assert.deepEqual(a.groups,[])}
   assert.equal(a.notes,body.line.split('----').slice(0,3).join('----'))
@@ -1079,7 +1138,7 @@ try {
   for(let i=0;i<80;i++){await tick();done=records.get('queue').value.jobs.find(j=>j.requestId===req.requestId);if(!['queued','running'].includes(done.status))break;await sleep(60)}
   assert.equal(done.status,'success',done.message)
   const a=accounts.find(a=>a.id===id)
-  if(id.includes('_pro_')){assert.equal(a.enabled,true);assert.equal(a.concurrencyLimit,personalImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?49:50);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
+  if(id.includes('_pro_')){assert.equal(a.enabled,true);assert.equal(a.concurrencyLimit,proImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?49:50);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
   else{assert.equal(a.enabled,false);assert.equal(a.concurrencyLimit,3)}
   accounts.splice(accounts.findIndex(a=>a.id===id),1)
   check(id+': legacy import also reserves its fresh proxy automatically without caller proxy or group fields')
@@ -1352,7 +1411,7 @@ try {
   if(id==='auto_fb_team')assert.deepEqual(a.groups.map(g=>g.id),['free-wait'])
    if(a.planType==='team')assert.deepEqual([a.concurrencyLimit,a.weight],[5,1])
   if(id.includes('business_sku')){assert.deepEqual([a.concurrencyLimit,a.weight],[10,20]);assert.equal(a.supplier,'shannian')}
-  assert.equal(done.implementationVersion,releaseVersion);assert.equal(done.cleanupStarted??false,false);assert.equal(done.logoutOthers??false,false)
+   assert.equal(done.implementationVersion,releaseVersion.split('+')[0]);assert.equal(done.cleanupStarted??false,false);assert.equal(done.logoutOthers??false,false)
   await request('automation',{enabled:false})
   check(id+': native workspace validation and RT refresh preserve automatic pause policy without any device worker')
  }
@@ -1361,7 +1420,7 @@ try {
   const n=completes.length,c=controls.length;await request('automation',{enabled:true})
   await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');assert.equal(job(a.id).automatic,true)
   const done=await finish(a.id);assert.equal(done.status,'success',done.message);assert.equal(a.enabled,enabled);assert.equal(completes.length,n+1)
-  if(!enabled){assert.ok(!controls.slice(c).some(([id,value])=>id===a.id&&value));await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');assert.equal(records.get('queue').value.automation.attempts[a.id].recovered,true)}
+   if(!enabled){assert.ok(!controls.slice(c).some(([id,value])=>id===a.id&&value));await request('automation',{enabled:false});await request('automation',{enabled:true});await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');assert.equal(records.get('queue').value.automation.attempts[a.id].recovered,true)}
   await request('automation',{enabled:false})
   check(`${a.id}: native Invalid proof triggers the same OAuth flow and preserves the original pause without a temporary enable`)
  }
@@ -1406,6 +1465,55 @@ try {
   assert.equal(stateAfter.loginFailureDetails.marker_unknown.category,'other')
   assert.match(stateAfter.loginFailureDetails.marker_unknown.message,/未保存具体原因/)
   check('Restart and terminal-history removal retain precise causes while timestamp-only legacy marks remain explicitly unknown')
+ }
+ {
+  const ok1=add('enable_native_1'), ok2=add('enable_native_2'), legacy=add('enable_legacy_rt'), noProxy=add('enable_no_proxy'), badState=add('enable_bad_state'), proxyChanged=add('enable_proxy_changed')
+  for(const row of [ok1,ok2,legacy,noProxy,badState,proxyChanged]) {
+   row.enabled=false;row.status='disabled';row.runtimeCredentialState='ready'
+  }
+  credentials.get(ok1.id).facts.material.refresh_token='rt.native.verified.1'
+  credentials.get(ok2.id).facts.material.refresh_token='rt.native.verified.2'
+  credentials.get(legacy.id).facts.material.refresh_token='xyhelpertoken_legacy_123'
+  credentials.get(proxyChanged.id).facts.material.refresh_token='rt.native.verified.changed'
+  noProxy.outboundProxyEndpoint=''
+  badState.status='error'
+  assert.equal((await request('enable',{accountIds:[ok1.id],confirmation:'wrong'})).status,400)
+  assert.equal((await request('enable',{accountIds:[legacy.id],confirmation:'enable_verified_accounts'})).status,400)
+  assert.equal((await request('enable',{accountIds:[noProxy.id],confirmation:'enable_verified_accounts'})).status,400)
+  assert.equal((await request('enable',{accountIds:[badState.id],confirmation:'enable_verified_accounts'})).status,400)
+  assert.equal((await request('enable',{accountIds:[ok1.id,legacy.id],confirmation:'enable_verified_accounts'})).status,400)
+  assert.equal(ok1.enabled,false)
+  const enabled=await request('enable',{accountIds:[ok1.id,ok2.id],confirmation:'enable_verified_accounts'})
+  assert.equal(enabled.status,200,JSON.stringify(enabled.value))
+  assert.deepEqual(enabled.value.enabledAccountIds,[ok1.id,ok2.id])
+  assert.equal(ok1.enabled,true);assert.equal(ok2.enabled,true)
+  assert.equal((await request('enable',{accountIds:[ok1.id],confirmation:'enable_verified_accounts'})).status,400)
+  assert.equal((await request('enable',{accountIds:[proxyChanged.id],confirmation:'enable_verified_accounts'})).status,400)
+  check('POST api/enable verifies explicit confirmation, paused/ready state, fixed proxy, native non-xyhelper RT and readback before enabling')
+ }
+ {
+  const a1=add('summary_ok'), a2=add('summary_fail'), batchId=randomUUID()
+  a1.enabled=false;a1.status='disabled';a2.enabled=false;a2.status='disabled'
+  assert.equal((await submit([a1.id,a2.id],batchId)).status,200)
+  assert.equal((await finish(a1.id)).status,'success')
+  assert.equal((await finish(a2.id)).status,'success')
+  // Simulate upgrading from a live queue that already has completed jobs but no summary record yet,
+  // then trimming completed jobs from queue.jobs after startup recovery persists summary.
+  await stop();records.delete('summary');records.get('executor').value.expires=0
+  await start();await tick()
+  assert.ok(records.has('summary'),'Startup recovery immediately bootstraps the persisted summary record')
+  await stop();records.get('executor').value.expires=0
+  records.get('queue').value.jobs=records.get('queue').value.jobs.filter(job=>job.accountId!==a1.id&&job.accountId!==a2.id)
+  await start()
+  const jobsState=(await request('jobs')).value
+  assert.equal(jobsState.batchSummary.requestId,batchId)
+  assert.equal(jobsState.batchSummary.total,2)
+  assert.equal(jobsState.batchSummary.success,2)
+  assert.equal(jobsState.batchSummary.failed,0)
+  assert.equal(jobsState.latestOutcomes[a1.id].status,'success')
+  assert.equal(jobsState.latestOutcomes[a2.id].status,'success')
+  assert.equal(a1.enabled,false);assert.equal(a2.enabled,false)
+  check('Batch summary and per-account latest outcomes bootstrap on upgrade and survive queue history trimming and restart')
  }
  assert.ok(!records.get('queue').value.automation.attempts[''],'Import failures without an account ID never create an empty automatic-attempt identity')
  await stop();console.log(`Verified ${passed} unified native protocol scenarios`)

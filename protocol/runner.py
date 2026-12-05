@@ -13,7 +13,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from diagnostics import describe_failure, mfa_generation_failure, mfa_shape, mfa_page, response_mfa_error, retry_action, stage_for_url, transport_reason
-from mailcom import MailcomClient, mailbox_password
+from mailcom import MailcomClient, MicrosoftRtClient, mailbox_password, msrt_credentials
 from mailshop_rt import MailshopError, fetch_rt
 from tracing import ObservedSession
 from workspace_pages import workspace_page
@@ -28,7 +28,7 @@ def parse_notes(notes, email):
     if not isinstance(notes, str) or len(notes) > 2000 or any(c in notes for c in "\r\n\0"):
         raise ValueError("credentials")
     parts = notes.strip().split("----")
-    if len(parts) not in (3, 4) or parts[0].strip().casefold() != email.strip().casefold() or not all(parts[1:]):
+    if len(parts) not in (3, 4, 5) or parts[0].strip().casefold() != email.strip().casefold() or not all(parts[1:]):
         raise ValueError("credentials")
     secret = parts[-1].strip().upper().replace(" ", "")
     core = secret.rstrip('=')
@@ -39,6 +39,13 @@ def parse_notes(notes, email):
 
 def mailcom_client(data, email):
     key = data.get('mailcomKey')
+    msrt = msrt_credentials(data.get('notes'), email)
+    if msrt:
+        client_id, refresh_token = msrt
+        try:
+            return MicrosoftRtClient(email, client_id, refresh_token, api_key=key)
+        except (TypeError, ValueError):
+            return None
     password = mailbox_password(data.get('notes'), email)
     if not password or not isinstance(key, str) or not key:
         return None

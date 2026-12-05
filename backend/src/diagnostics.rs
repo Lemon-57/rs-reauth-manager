@@ -66,11 +66,11 @@ pub fn mailshop_failure(output: &Value) -> String {
     if matches!(
         reason_code,
         "account_rejected" | "api_rejected" | "http_rejected" | "rt_missing"
-    )
-        && let Some(detail) = diagnostic["detail"].as_str().filter(|text| {
-            !text.trim().is_empty() && text.chars().count() <= 240 && !text.chars().any(char::is_control)
-        })
-    {
+    ) && let Some(detail) = diagnostic["detail"].as_str().filter(|text| {
+        !text.trim().is_empty()
+            && text.chars().count() <= 240
+            && !text.chars().any(char::is_control)
+    }) {
         message.push_str(&format!("：{detail}"));
     }
     message
@@ -169,9 +169,8 @@ fn render(diagnostic: &Value, include_previous: bool) -> String {
         "mailcom_transport" => "Mailcom 连接失败或响应中断",
         "mailcom_identity_mismatch" => "Mailcom 返回的邮箱与当前账号不一致，未使用验证码",
         "mailcom_response_invalid" => "Mailcom 响应格式无效",
-        "mailcom_email" | "mailcom_password" | "mailcom_key" | "mailcom_base_url" | "mailcom_limit" => {
-            "Mailcom 取码配置无效"
-        }
+        "mailcom_email" | "mailcom_password" | "mailcom_key" | "mailcom_base_url"
+        | "mailcom_limit" => "Mailcom 取码配置无效",
         "phone_required" => "上游要求手机验证，需要人工完成",
         "phone_verification_failed" => "手机验证未完成，需要人工检查验证状态",
         "profile_required" => "上游要求补充账号资料",
@@ -211,8 +210,11 @@ fn render(diagnostic: &Value, include_previous: bool) -> String {
     let mut message = format!("{stage}：{reason}");
     if let Some(shape) = diagnostic["mfaShape"].as_u64().filter(|v| *v < (1 << 28)) {
         message.push_str(&format!(" [验证响应结构 {shape}]"));
-        if let Some(page) = diagnostic["mfaPage"].as_str().filter(|v| v.len() <= 64
-            && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')) {
+        if let Some(page) = diagnostic["mfaPage"].as_str().filter(|v| {
+            v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        }) {
             message.push_str(&format!(" [验证页面 {page}]"));
         }
     }
@@ -276,7 +278,11 @@ mod tests {
             mailshop_failure(&json!({"event":"error","code":"mailshop_rt_unconfirmed"})),
             "Mailshop 未返回可用的 RT"
         );
-        for detail in [json!("line\nprivate"), json!("x".repeat(241)), json!({"raw":"private"})] {
+        for detail in [
+            json!("line\nprivate"),
+            json!("x".repeat(241)),
+            json!({"raw":"private"}),
+        ] {
             let output = json!({"event":"error","code":"mailshop_rt_unconfirmed","diagnostic":{
                 "reason":"http_rejected","httpStatus":9999,"apiCode":"private","detail":detail
             }});
@@ -297,7 +303,10 @@ mod tests {
             ("primary_factor_required", "other"),
             ("password_rejected", "other"),
         ] {
-            let text = message(&json!({"diagnostic":{"stage":"mfa_verify","reason":reason,"httpStatus":403}}), "fallback");
+            let text = message(
+                &json!({"diagnostic":{"stage":"mfa_verify","reason":reason,"httpStatus":403}}),
+                "fallback",
+            );
             assert_eq!(login_failure_category(&text), expected);
         }
         assert_eq!(login_failure_category(""), "other");

@@ -4,6 +4,7 @@ mod automatic;
 mod control;
 mod deletion;
 mod diagnostics;
+mod enablement;
 mod executor;
 mod grouping;
 mod host;
@@ -12,6 +13,7 @@ mod native;
 mod onboarding;
 mod plans;
 mod recovery;
+mod summary;
 mod verification;
 mod worker;
 
@@ -28,6 +30,74 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+const DIRECTORY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const AUTOMATIC_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const AUTOMATIC_SCAN_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const DIRECTORY_PAGE_SIZE: usize = 100;
+const ERROR_DIRECTORY_PAGE_SIZE: usize = 200;
+
+#[derive(Clone, Default)]
+struct DirectoryCache {
+    state: Arc<Mutex<Option<(std::time::Instant, u64, Arc<Vec<Value>>)>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DirectoryCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    async fn get(&self, host: &HostClient) -> Result<Arc<Vec<Value>>, PluginFault> {
+        self.get_or_load(directory_uncached(host)).await
+    }
+
+    async fn get_or_load<F>(&self, load: F) -> Result<Arc<Vec<Value>>, PluginFault>
+    where
+        F: std::future::Future<Output = Result<Vec<Value>, PluginFault>>,
+    {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.state.lock().await;
+        if let Some((loaded_at, cached_generation, accounts)) = state.as_ref()
+            && *cached_generation == generation
+            && loaded_at.elapsed() < DIRECTORY_CACHE_TTL
+        {
+            return Ok(Arc::clone(accounts));
+        }
+        let accounts = Arc::new(load.await?);
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *state = Some((std::time::Instant::now(), generation, Arc::clone(&accounts)));
+        } else {
+            *state = None;
+        }
+        Ok(accounts)
+    }
+
+    fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut state) = self.state.try_lock() {
+            *state = None;
+        }
+    }
+}
+
+fn automatic_scan_due(last: Option<std::time::Instant>, current: std::time::Instant) -> bool {
+    last.is_none_or(|last| current.duration_since(last) >= AUTOMATIC_SCAN_INTERVAL)
+}
+
+fn automatic_scan_due_with_backlog(
+    last: Option<std::time::Instant>,
+    current: std::time::Instant,
+    has_backlog: bool,
+) -> bool {
+    let interval = if has_backlog {
+        AUTOMATIC_SCAN_BACKLOG_INTERVAL
+    } else {
+        AUTOMATIC_SCAN_INTERVAL
+    };
+    last.is_none_or(|last| current.duration_since(last) >= interval)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +187,8 @@ pub struct Queue {
     automation: automatic::Automation,
     #[serde(default, rename = "pendingBatches")]
     pending_batches: Vec<PendingBatch>,
+    #[serde(default, rename = "pendingImports")]
+    pending_imports: Vec<PendingImportBatch>,
     #[serde(default, rename = "loginFailureHistory")]
     login_failure_history: std::collections::BTreeMap<String, LoginFailure>,
 }
@@ -125,6 +197,35 @@ pub struct Queue {
 struct PendingBatch {
     request_id: String,
     account_ids: std::collections::VecDeque<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingImportItem {
+    pub(crate) line: usize,
+    pub(crate) email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rt_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_start_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_at: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingImportBatch {
+    pub(crate) prefix: String,
+    #[serde(default)]
+    pub(crate) single: bool,
+    pub(crate) items: std::collections::VecDeque<PendingImportItem>,
+}
+impl PendingImportBatch {
+    pub(crate) fn item_request_id(&self, line: usize) -> String {
+        if self.single {
+            self.prefix.clone()
+        } else {
+            format!("{}:{line}", self.prefix)
+        }
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +266,22 @@ impl Job {
     }
 }
 impl Queue {
+    pub(crate) fn jobs_slice(&self) -> &[Job] {
+        &self.jobs
+    }
+    pub(crate) fn first_pending_batch_id(&self) -> Option<&str> {
+        self.pending_batches
+            .first()
+            .map(|batch| batch.request_id.as_str())
+    }
+    #[cfg(test)]
+    pub(crate) fn push_test_jobs(&mut self, jobs: Vec<Job>) {
+        self.jobs.extend(jobs);
+    }
+    #[cfg(test)]
+    pub(crate) fn retain_active_only_for_test(&mut self) {
+        self.jobs.retain(Job::active);
+    }
     fn login_failure_history(&self) -> std::collections::BTreeMap<String, LoginFailure> {
         let mut history = self.login_failure_history.clone();
         for job in self.jobs.iter().filter(|job| !job.account_id.is_empty()) {
@@ -249,7 +366,39 @@ impl Queue {
                     .cloned()
                     .map(|id| Job::queued(&batch.request_id, id))
             }))
+            .chain(self.pending_imports.iter().flat_map(|batch| {
+                batch
+                    .items
+                    .iter()
+                    .map(|item| onboarding::queued_import_job(batch.item_request_id(item.line), item))
+            }))
             .collect()
+    }
+    pub(crate) fn count_batch_active(&self, batch_id: &str) -> (usize, usize) {
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        for job in &self.jobs {
+            if job.import_info.is_none()
+                && job
+                    .request_id
+                    .split_once(':')
+                    .map(|(prefix, _)| prefix)
+                    .unwrap_or(&job.request_id)
+                    == batch_id
+            {
+                if job.status == "queued" {
+                    queued += 1;
+                } else if job.status == "running" {
+                    running += 1;
+                }
+            }
+        }
+        for batch in &self.pending_batches {
+            if batch.request_id == batch_id {
+                queued += batch.account_ids.len();
+            }
+        }
+        (queued, running)
     }
     fn has_active(&self) -> bool {
         self.jobs.iter().any(Job::active)
@@ -257,6 +406,10 @@ impl Queue {
                 .pending_batches
                 .iter()
                 .any(|b| !b.account_ids.is_empty())
+            || self
+                .pending_imports
+                .iter()
+                .any(|b| !b.items.is_empty())
     }
     fn account_active(&self, id: &str) -> bool {
         self.jobs.iter().any(|j| j.account_id == id && j.active())
@@ -285,6 +438,53 @@ impl Queue {
             self.pending_batches.remove(0);
         }
         None
+    }
+    fn take_next_pending_import(&mut self, position: usize) -> Option<usize> {
+        while let Some(batch) = self.pending_imports.first_mut() {
+            if let Some(item) = batch.items.pop_front() {
+                let request_id = batch.item_request_id(item.line);
+                let job = onboarding::queued_import_job(request_id, &item);
+                if batch.items.is_empty() {
+                    self.pending_imports.remove(0);
+                }
+                self.jobs.insert(position, job);
+                return Some(position);
+            }
+            self.pending_imports.remove(0);
+        }
+        None
+    }
+    fn has_pending_import_request(&self, request_id: &str) -> bool {
+        self.pending_imports.iter().any(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| batch.item_request_id(item.line) == request_id)
+        })
+    }
+    fn cancel_pending_imports(&mut self, request: Option<&str>) {
+        let mut cancelled = Vec::new();
+        for batch in &mut self.pending_imports {
+            let prefix = batch.prefix.clone();
+            let single = batch.single;
+            batch.items.retain(|item| {
+                let key = if single {
+                    prefix.clone()
+                } else {
+                    format!("{prefix}:{}", item.line)
+                };
+                if request.is_none_or(|r| r == key) {
+                    let mut job = onboarding::queued_import_job(key, item);
+                    job.finish("cancelled", "已取消，尚未开始导入");
+                    cancelled.push(job);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.pending_imports.retain(|b| !b.items.is_empty());
+        self.jobs.extend(cancelled);
     }
     fn remove_pending(&mut self, ids: &[String]) {
         for batch in &mut self.pending_batches {
@@ -329,9 +529,18 @@ struct Manager {
     mailshop_rt_emails: Option<Vec<String>>,
     mailcom_key: Option<String>,
     runtime: worker::Runtime,
-    worker: Option<worker::Worker>,
+    workers: Vec<worker::Worker>,
+    default_concurrency: usize,
+    worker_notify: Arc<tokio::sync::Notify>,
+    wake_requested: Arc<std::sync::atomic::AtomicBool>,
+    drain_until: Option<std::time::Instant>,
     recovered: bool,
     next_refresh_group_check: Option<std::time::Instant>,
+    directory_cache: DirectoryCache,
+    automatic_scan_at: Option<std::time::Instant>,
+    automatic_scan_backlog: bool,
+    had_active_jobs: Option<bool>,
+    automatic_scan_reset: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -391,13 +600,16 @@ fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: [
             ("GET", "api/accounts"),
+            ("GET", "api/accounts-errors"),
             ("GET", "api/jobs"),
             ("GET", "api/executor"),
             ("POST", "api/standby"),
             ("POST", "api/submit"),
+            ("POST", "api/enable"),
             ("POST", "api/import"),
             ("POST", "api/import-line"),
             ("POST", "api/automation"),
+            ("POST", "api/concurrency"),
             ("POST", "api/cancel"),
             ("POST", "api/delete"),
             ("POST", "api/tick"),
@@ -442,7 +654,7 @@ fn notes_valid(a: &Value) -> bool {
         return false;
     };
     let parts: Vec<_> = notes.trim().split("----").collect();
-    matches!(parts.len(), 3 | 4)
+    matches!(parts.len(), 3 | 4 | 5)
         && a["email"]
             .as_str()
             .is_some_and(|email| parts[0].trim().eq_ignore_ascii_case(email))
@@ -456,7 +668,7 @@ fn import_notes_valid(email: &str, notes: &str) -> bool {
         return false;
     }
     let parts: Vec<_> = notes.trim().split("----").collect();
-    if !matches!(parts.len(), 3 | 4)
+    if !matches!(parts.len(), 3 | 4 | 5)
         || !parts[0].trim().eq_ignore_ascii_case(email.trim())
         || parts[1..].iter().any(|part| part.is_empty())
     {
@@ -490,6 +702,34 @@ fn require_idle(a: &Value) -> Result<(), PluginFault> {
         return Err(fault("账号仍有在途请求或并发状态未知，请空闲后重试"));
     }
     Ok(())
+}
+async fn account_detail_optional(
+    host: &HostClient,
+    id: &str,
+) -> Result<Option<Value>, PluginFault> {
+    let (status, bytes) = host::admin_http(
+        host,
+        "GET",
+        &query("/api/admin/accounts/detail", &[("accountId", id)]),
+        None,
+    )
+    .await?;
+    if status == 404 {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| fault("账号详情格式无效"))?;
+    if !(200..300).contains(&status) || value["code"] != 200 {
+        return Err(fault("账号详情读取失败，未确认目录状态"));
+    }
+    let account = value
+        .get("data")
+        .and_then(|data| data.get("account"))
+        .cloned()
+        .ok_or_else(|| fault("账号详情缺少账号数据"))?;
+    if account["id"] != id {
+        return Err(fault("账号详情身份不匹配"));
+    }
+    Ok(Some(account))
 }
 async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
     let data = admin(
@@ -564,21 +804,41 @@ async fn proxy(host: &HostClient, a: &Value) -> Result<String, PluginFault> {
     }
     Ok(text.into())
 }
-async fn directory(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
+async fn paged_directory(
+    host: &HostClient,
+    status: Option<&str>,
+    page_size: usize,
+) -> Result<Vec<Value>, PluginFault> {
     let mut accounts = vec![];
     let mut seen = std::collections::BTreeSet::new();
     for page in 1..=100u16 {
-        let data = admin(
-            host,
-            "GET",
-            &format!("/api/admin/accounts?provider=openai&page={page}&pageSize=100"),
-            None,
-        )
-        .await?;
+        let page_text = page.to_string();
+        let page_size_text = page_size.to_string();
+        let path = if let Some(status) = status {
+            query(
+                "/api/admin/accounts",
+                &[
+                    ("provider", "openai"),
+                    ("status", status),
+                    ("page", &page_text),
+                    ("pageSize", &page_size_text),
+                ],
+            )
+        } else {
+            query(
+                "/api/admin/accounts",
+                &[
+                    ("provider", "openai"),
+                    ("page", &page_text),
+                    ("pageSize", &page_size_text),
+                ],
+            )
+        };
+        let data = admin(host, "GET", &path, None).await?;
         let items = data["items"]
             .as_array()
             .ok_or_else(|| fault("账号列表格式无效"))?;
-        if items.len() > 100 {
+        if items.len() > page_size {
             return Err(fault("账号分页大小无效"));
         }
         for a in items {
@@ -591,17 +851,72 @@ async fn directory(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
             }
             accounts.push(a.clone());
         }
-        if items.len() < 100 {
+        if items.len() < page_size {
             return Ok(accounts);
         }
     }
     Err(fault("账号超过本次读取上限"))
 }
+
+async fn directory_uncached(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
+    paged_directory(host, None, DIRECTORY_PAGE_SIZE).await
+}
+
+fn account_email_matches(account: &Value, email: &str) -> bool {
+    account["email"]
+        .as_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(email))
+}
+
+async fn accounts_by_email(host: &HostClient, email: &str) -> Result<Vec<Value>, PluginFault> {
+    let mut accounts = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for page in 1..=100u16 {
+        let page_text = page.to_string();
+        let page_size_text = DIRECTORY_PAGE_SIZE.to_string();
+        let path = query(
+            "/api/admin/accounts",
+            &[
+                ("provider", "openai"),
+                ("search", email),
+                ("page", &page_text),
+                ("pageSize", &page_size_text),
+            ],
+        );
+        let data = admin(host, "GET", &path, None).await?;
+        let items = data["items"]
+            .as_array()
+            .ok_or_else(|| fault("账号搜索结果格式无效"))?;
+        if items.len() > DIRECTORY_PAGE_SIZE {
+            return Err(fault("账号搜索分页大小无效"));
+        }
+        for account in items {
+            let id = account["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| fault("账号搜索身份无效"))?;
+            if !seen.insert(id.to_owned()) {
+                return Err(fault("账号搜索存在重复分页"));
+            }
+            if account_email_matches(account, email) {
+                accounts.push(account.clone());
+            }
+        }
+        if items.len() < DIRECTORY_PAGE_SIZE {
+            return Ok(accounts);
+        }
+    }
+    Err(fault("账号搜索结果超过本次读取上限"))
+}
+
 fn account_row(a: &Value, groups: Vec<Value>) -> Value {
     json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups,"supplier":a["supplier"],"manualExpiresAt":a["manualExpiresAt"],"manualExpiresAtDisplay":a["manualExpiresAtDisplay"],"usage":{"lastUsedAt":a["usage"]["lastUsedAt"],"lastUsedAtDisplay":a["usage"]["lastUsedAtDisplay"],"lastUsedAtFullDisplay":a["usage"]["lastUsedAtFullDisplay"]}})
 }
-async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
-    let accounts = directory(host).await?;
+async fn rows_from_accounts(
+    host: &HostClient,
+    accounts: &[Value],
+    complete: bool,
+) -> Result<Value, PluginFault> {
     let (queue, _) = host::load(host).await?;
     let mut rows = vec![];
     for a in accounts.iter().filter(|a| eligible(a)) {
@@ -620,7 +935,19 @@ async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
         row["automaticStatus"] = automatic::status(a, &queue, now()).unwrap_or(Value::Null);
         rows.push(row);
     }
-    Ok(json!({"accounts":rows}))
+    Ok(json!({"accounts":rows,"complete":complete}))
+}
+async fn rows(host: &HostClient, cache: &DirectoryCache) -> Result<Value, PluginFault> {
+    let accounts = cache.get(host).await?;
+    rows_from_accounts(host, accounts.as_ref(), true).await
+}
+async fn error_rows(host: &HostClient) -> Result<Value, PluginFault> {
+    let accounts = paged_directory(host, Some("error"), ERROR_DIRECTORY_PAGE_SIZE).await?;
+    let accounts = accounts
+        .into_iter()
+        .filter(|account| account["status"] == "error")
+        .collect::<Vec<_>>();
+    rows_from_accounts(host, &accounts, false).await
 }
 fn protocol_error(code: &str) -> &'static str {
     match code {
@@ -777,9 +1104,340 @@ impl Manager {
             .ok_or_else(|| fault("未配置 Mailshop RT 接口"))?;
         let input = json!({"action":"mailshop_rt","notes":account["notes"],"email":account["email"],"mailshopRtApiKey":key});
         snapshot["mailshopRt"] = json!(true);
+        let account_id = account["id"].as_str().unwrap_or_default().to_owned();
         self.runtime
-            .start(input, String::new(), snapshot, request_id)
+            .start(
+                input,
+                String::new(),
+                snapshot,
+                request_id,
+                account_id,
+                false,
+                Arc::clone(&self.worker_notify),
+            )
             .await
+    }
+
+    fn is_draining(&self) -> bool {
+        self.drain_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    fn has_import_worker(&self) -> bool {
+        self.workers.iter().any(|worker| worker.is_import)
+    }
+
+    fn worker_ready(worker: &mut worker::Worker) -> Result<bool, PluginFault> {
+        let (has_result, drained) = {
+            let data = worker
+                .output
+                .lock()
+                .map_err(|_| fault("协议结果读取失败"))?;
+            (data.result.is_some(), data.drained)
+        };
+        if has_result {
+            return Ok(true);
+        }
+        if worker.snapshot["mailshopRt"] == true
+            && (now().saturating_sub(worker.started) > 120000 || drained)
+        {
+            return Ok(true);
+        }
+        if now().saturating_sub(worker.started) > 420000 {
+            return Ok(true);
+        }
+        if worker
+            .child
+            .try_wait()
+            .map_err(|_| fault("协议进程状态不可用"))?
+            .is_some()
+            && drained
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn find_ready_worker_index(&mut self) -> Result<Option<usize>, PluginFault> {
+        for (index, worker) in self.workers.iter_mut().enumerate() {
+            if Self::worker_ready(worker)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn needs_pump_tick(&mut self) -> bool {
+        if self
+            .wake_requested
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return true;
+        }
+        for worker in &mut self.workers {
+            if matches!(Self::worker_ready(worker), Ok(true)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next_queued_position(&self, queue: &mut Queue) -> Option<usize> {
+        let queued = queue.jobs.iter().position(|job| {
+            job.status == "queued"
+                && !self.workers.iter().any(|worker| {
+                    worker.request_id == job.request_id
+                        || (!job.account_id.is_empty() && worker.account_id == job.account_id)
+                })
+        });
+        match queued {
+            Some(position)
+                if onboarding::waits_for_authorization_batch(
+                    self,
+                    queue,
+                    &queue.jobs[position],
+                ) =>
+            {
+                queue.take_next_pending(position).or(Some(position))
+            }
+            Some(position) => Some(position),
+            None => queue
+                .take_next_pending(queue.jobs.len())
+                .or_else(|| queue.take_next_pending_import(queue.jobs.len())),
+        }
+    }
+
+    async fn harvest_worker(
+        &mut self,
+        host: &HostClient,
+        mut current: worker::Worker,
+    ) -> Result<(), PluginFault> {
+        let (mut queue, version) = host::load(host).await?;
+        let output = current
+            .output
+            .lock()
+            .map_err(|_| fault("协议结果读取失败"))?
+            .result
+            .take();
+        let position = queue
+            .jobs
+            .iter()
+            .position(|j| j.request_id == current.request_id);
+        let Some(position) = position else {
+            return Ok(());
+        };
+        let job = &mut queue.jobs[position];
+        if let Some(output) = output {
+            if current.snapshot["mailshopRt"] == true {
+                let Some(rt) = output["refreshToken"].as_str().filter(|rt| {
+                    output["event"] == "mailshop_rt"
+                        && !rt.is_empty()
+                        && rt.len() <= 32768
+                        && rt.bytes().all(|byte| byte.is_ascii_graphic())
+                }) else {
+                    job.finish_without_mailshop_rt(&format!(
+                        "GMX RT：{}，未写回；未自动重试",
+                        diagnostics::mailshop_failure(&output)
+                    ));
+                    host::save(host, &queue, version).await?;
+                    let _ = summary::sync_from_queue(host, &queue, None, None).await;
+                    return Ok(());
+                };
+                let result = async {
+                    let account = mailshop_target(
+                        host,
+                        &job.account_id,
+                        &current.snapshot,
+                        job.automatic,
+                    )
+                    .await?;
+                    let revision = account["_credentialRevision"]
+                        .as_u64()
+                        .ok_or_else(|| fault("原账号凭据版本不可用"))?;
+                    native::replace_rt(
+                        host,
+                        &account,
+                        revision,
+                        rt,
+                        native::RtReplacementMode::Mailshop,
+                    )
+                    .await
+                }
+                .await;
+                match result {
+                    Ok(true) => job.finish(
+                        "success",
+                        "RS 已写回 Mailshop RT，已确认移入 GPT Pro 分组，原启停和固定代理保持",
+                    ),
+                    Ok(false) => job.finish(
+                        "success",
+                        "RS 已验证并写回 Mailshop RT，套餐与工作区已读回，原启停和固定代理保持",
+                    ),
+                    Err(error) => {
+                        job.finish("review", &format!("GMX RT：{}；未自动重试", error.message))
+                    }
+                }
+                host::save(host, &queue, version).await?;
+                let _ = summary::sync_from_queue(host, &queue, None, None).await;
+                return Ok(());
+            }
+            let login_rejected = mailshop_login_failure(&output);
+            if current.snapshot["mailshopEligible"] == true
+                && login_rejected
+                && let Ok(account) =
+                    mailshop_target(host, &job.account_id, &current.snapshot, job.automatic).await
+            {
+                job.step = "mailshop_rt".into();
+                job.message = "原生登录失败，正在请求 Mailshop RT".into();
+                let request = job.request_id.clone();
+                host::save(host, &queue, version).await?;
+                let snapshot = std::mem::take(&mut current.snapshot);
+                drop(current);
+                let worker = self.start_mailshop(&account, snapshot, request).await?;
+                self.workers.push(worker);
+                return Ok(());
+            }
+            if matches!(
+                output["event"].as_str(),
+                Some(
+                    "complete"
+                        | "free_fallback"
+                        | "forced_workspace"
+                        | "forced_free"
+                        | "team_upgrade"
+                        | "workspace_recovered"
+                )
+            ) {
+                job.step = "saving".into();
+                current.snapshot["flowId"] = json!(current.flow);
+                match native::complete(host, job, &mut current.snapshot, &output).await {
+                    Ok((message, free)) => {
+                        if job.new_account {
+                            job.account_id = current.snapshot["createdAccountId"]
+                                .as_str()
+                                .ok_or_else(|| fault("新增账号 ID 未确认"))?
+                                .to_owned();
+                        }
+                        job.finish("success", &message);
+                        if free {
+                            job.step = "free".into();
+                        }
+                    }
+                    Err(error) => {
+                        if job.new_account
+                            && let Some(id) = current.snapshot["createdAccountId"].as_str()
+                        {
+                            job.account_id = id.to_owned();
+                        }
+                        job.finish("review",&format!("原生授权或归组未确认：{}；请核对账号启停及提交回执，不会自动改走插件换取 RT",error.message));
+                    }
+                }
+            } else {
+                let code = output["code"].as_str().unwrap_or_default();
+                let fallback = if job.new_account && code == "workspace" {
+                    "新账号的工作区选择未完成，未提交 RS 原生授权"
+                } else {
+                    protocol_error(code)
+                };
+                let message = diagnostics::message(&output, fallback);
+                job.finish("failed", &message);
+                if output["code"] == "workspace" && job.force_workspace_id.is_none() {
+                    job.step = "workspace".into();
+                    job.workspace_choices = workspace_choices(&output);
+                } else if login_rejected && current.snapshot["acceptCurrentProfile"] == true {
+                    job.step = "login_rejected".into();
+                }
+            }
+            if job.status == "success" {
+                let id = job.account_id.clone();
+                let success_message = job.message.clone();
+                let success_step = job.step.clone();
+                job.status = "running".into();
+                job.step = "verify_refresh".into();
+                job.finished_at = None;
+                host::save(host, &queue, version).await?;
+                let verified = verification::finish(host, &id, &current.snapshot).await;
+                let (mut latest, version) = host::load(host).await?;
+                match verified {
+                    Ok(()) => {
+                        let message =
+                            format!("{success_message}；本次原生 RT 刷新及保存已确认");
+                        latest
+                            .jobs
+                            .iter_mut()
+                            .find(|j| j.request_id == current.request_id)
+                            .ok_or_else(|| fault("授权任务记录未确认"))?
+                            .finish("success", &message);
+                        if success_step == "free" {
+                            latest
+                                .jobs
+                                .iter_mut()
+                                .find(|j| j.request_id == current.request_id)
+                                .ok_or_else(|| fault("授权任务记录未确认"))?
+                                .step = "free".into();
+                        }
+                    }
+                    Err(error) => latest
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.request_id == current.request_id)
+                        .ok_or_else(|| fault("授权任务记录未确认"))?
+                        .finish(
+                            "review",
+                            &format!(
+                                "{}；请核对已保存 RT 与账号启停，不会自动重放",
+                                error.message
+                            ),
+                        ),
+                }
+                host::save(host, &latest, version).await?;
+                let _ = summary::sync_from_queue(host, &latest, None, None).await;
+                return Ok(());
+            }
+        } else if current.snapshot["mailshopRt"] == true
+            && (now().saturating_sub(current.started) > 120000 || {
+                let state = current
+                    .output
+                    .lock()
+                    .map_err(|_| fault("协议结果读取失败"))?;
+                state.drained && state.result.is_none()
+            })
+        {
+            job.finish_without_mailshop_rt(
+                "Mailshop RT 获取超时或进程退出，未写回，不会自动重试",
+            );
+        } else if now().saturating_sub(current.started) > 420000 {
+            let message = if job.cleanup_started {
+                "授权或 RT 验证超时，账号保持暂停，请人工核对，不会自动重试"
+            } else {
+                "协议登录超时，未自动重试"
+            };
+            job.finish(
+                if job.cleanup_started {
+                    "review"
+                } else {
+                    "failed"
+                },
+                message,
+            );
+        } else {
+            let message = if job.cleanup_started {
+                "授权进程异常结束，账号保持暂停，请核对已保存 RT 状态"
+            } else {
+                "协议进程已退出，未取得有效回调"
+            };
+            job.finish(
+                if job.cleanup_started {
+                    "review"
+                } else {
+                    "failed"
+                },
+                message,
+            );
+        }
+        host::save(host, &queue, version).await?;
+        let _ = summary::sync_from_queue(host, &queue, None, None).await;
+        Ok(())
     }
 
     async fn recover(&mut self, host: &HostClient) -> Result<(), PluginFault> {
@@ -799,15 +1457,65 @@ impl Manager {
                 changed = true;
             }
         }
-        if changed {
-            host::save(host, &queue, version).await?
+        if !queue.pending_imports.is_empty() {
+            for batch in queue.pending_imports.drain(..) {
+                let prefix = batch.prefix;
+                let single = batch.single;
+                for item in batch.items {
+                    let key = if single {
+                        prefix.clone()
+                    } else {
+                        format!("{prefix}:{}", item.line)
+                    };
+                    let mut job = onboarding::queued_import_job(key, &item);
+                    job.finish(
+                        "interrupted",
+                        "插件进程已重启，待导入资料已不在内存，请核对账号后重新提交，未自动重放",
+                    );
+                    queue.jobs.push(job);
+                }
+            }
+            changed = true;
         }
+        if changed {
+            host::save(host, &queue, version).await?;
+        }
+        let _ = summary::sync_from_queue(host, &queue, None, None).await;
         self.recovered = true;
         Ok(())
     }
-    async fn tick(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+    async fn tick(
+        &mut self,
+        host: &HostClient,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), PluginFault> {
+        let result = self.tick_inner(host, deadline).await;
+        if self.had_active_jobs == Some(true) {
+            self.directory_cache.invalidate();
+        }
+        result
+    }
+
+    async fn tick_inner(
+        &mut self,
+        host: &HostClient,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), PluginFault> {
         self.recover(host).await?;
         let (mut queue, mut version) = host::load(host).await?;
+        if self
+            .automatic_scan_reset
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.automatic_scan_at = None;
+            self.automatic_scan_backlog = false;
+            self.directory_cache.invalidate();
+        }
+        let active_jobs = queue.has_active();
+        if self.had_active_jobs == Some(true) && !active_jobs {
+            self.directory_cache.invalidate();
+        }
+        self.had_active_jobs = Some(active_jobs);
         // SDK 取消父调用时会直接丢弃 future，跳过原调用的错误收尾。
         // 此时已持久化的 running 意图可能还在，但准备资料或取出的 worker
         // 已随 future 释放。管理锁保证这里不会与仍在执行的同步阶段重叠。
@@ -816,9 +1524,9 @@ impl Manager {
         for job in &mut queue.jobs {
             if job.status == "running"
                 && !self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.request_id == job.request_id)
+                    .workers
+                    .iter()
+                    .any(|worker| worker.request_id == job.request_id)
             {
                 job.finish(
                     "review",
@@ -829,6 +1537,7 @@ impl Manager {
         }
         if orphaned {
             host::save(host, &queue, version).await?;
+            let _ = summary::sync_from_queue(host, &queue, None, None).await;
             onboarding::prune(self, &queue);
             return Ok(());
         }
@@ -842,288 +1551,106 @@ impl Manager {
             }
             if cancelled {
                 host::save(host, &queue, version).await?;
+                let _ = summary::sync_from_queue(host, &queue, None, None).await;
                 return Ok(());
             }
         }
-        if let Some(mut current) = self.worker.take() {
-            let output = current
-                .output
-                .lock()
-                .map_err(|_| fault("协议结果读取失败"))?
-                .result
-                .take();
-            let position = queue
-                .jobs
-                .iter()
-                .position(|j| j.request_id == current.request_id);
-            let Some(position) = position else {
-                return Err(fault("任务状态发生冲突，已停止协议进程"));
-            };
-            let job = &mut queue.jobs[position];
-            if let Some(output) = output {
-                if current.snapshot["mailshopRt"] == true {
-                    let Some(rt) = output["refreshToken"].as_str().filter(|rt| {
-                        output["event"] == "mailshop_rt"
-                            && !rt.is_empty()
-                            && rt.len() <= 32768
-                            && rt.bytes().all(|byte| byte.is_ascii_graphic())
-                    }) else {
-                        job.finish_without_mailshop_rt(&format!(
-                            "GMX RT：{}，未写回；未自动重试",
-                            diagnostics::mailshop_failure(&output)
-                        ));
-                        host::save(host, &queue, version).await?;
-                        return Ok(());
-                    };
-                    let result = async {
-                        let account = mailshop_target(
-                            host,
-                            &job.account_id,
-                            &current.snapshot,
-                            job.automatic,
-                        )
-                        .await?;
-                        let revision = account["_credentialRevision"]
-                            .as_u64()
-                            .ok_or_else(|| fault("原账号凭据版本不可用"))?;
-                        native::replace_rt(
-                            host,
-                            &account,
-                            revision,
-                            rt,
-                            native::RtReplacementMode::Mailshop,
-                        )
-                        .await
-                    }
-                    .await;
-                    match result {
-                        Ok(true) => job.finish(
-                            "success",
-                            "RS 已写回 Mailshop RT，已确认移入 GPT Pro 分组，原启停和固定代理保持",
-                        ),
-                        Ok(false) => job.finish(
-                            "success",
-                            "RS 已验证并写回 Mailshop RT，套餐与工作区已读回，原启停和固定代理保持",
-                        ),
-                        Err(error) => {
-                            job.finish("review", &format!("GMX RT：{}；未自动重试", error.message))
-                        }
-                    }
-                    host::save(host, &queue, version).await?;
-                    return Ok(());
-                }
-                let login_rejected = mailshop_login_failure(&output);
-                if current.snapshot["mailshopEligible"] == true
-                    && login_rejected
-                    && let Ok(account) =
-                        mailshop_target(host, &job.account_id, &current.snapshot, job.automatic)
-                            .await
-                {
-                    job.step = "mailshop_rt".into();
-                    job.message = "原生登录失败，正在请求 Mailshop RT".into();
-                    let request = job.request_id.clone();
-                    host::save(host, &queue, version).await?;
-                    let snapshot = std::mem::take(&mut current.snapshot);
-                    drop(current);
-                    self.worker = Some(self.start_mailshop(&account, snapshot, request).await?);
-                    return Ok(());
-                }
-                if matches!(
-                    output["event"].as_str(),
-                    Some(
-                        "complete"
-                            | "free_fallback"
-                            | "forced_workspace"
-                            | "forced_free"
-                            | "team_upgrade"
-                            | "workspace_recovered"
-                    )
-                ) {
-                    job.step = "saving".into();
-                    current.snapshot["flowId"] = json!(current.flow);
-                    match native::complete(host, job, &mut current.snapshot, &output).await {
-                        Ok((message, free)) => {
-                            if job.new_account {
-                                job.account_id = current.snapshot["createdAccountId"]
-                                    .as_str()
-                                    .ok_or_else(|| fault("新增账号 ID 未确认"))?
-                                    .to_owned();
-                            }
-                            job.finish("success", &message);
-                            if free {
-                                job.step = "free".into();
-                            }
-                        }
-                        Err(error) => {
-                            if job.new_account
-                                && let Some(id) = current.snapshot["createdAccountId"].as_str()
-                            {
-                                job.account_id = id.to_owned();
-                            }
-                            job.finish("review",&format!("原生授权或归组未确认：{}；请核对账号启停及提交回执，不会自动改走插件换取 RT",error.message));
-                        }
-                    }
-                } else {
-                    let code = output["code"].as_str().unwrap_or_default();
-                    let fallback = if job.new_account && code == "workspace" {
-                        "新账号的工作区选择未完成，未提交 RS 原生授权"
-                    } else {
-                        protocol_error(code)
-                    };
-                    let message = diagnostics::message(&output, fallback);
-                    job.finish("failed", &message);
-                    if output["code"] == "workspace" && job.force_workspace_id.is_none() {
-                        job.step = "workspace".into();
-                        job.workspace_choices = workspace_choices(&output);
-                    } else if login_rejected && current.snapshot["acceptCurrentProfile"] == true {
-                        job.step = "login_rejected".into();
-                    }
-                }
-                if job.status == "success" {
-                    let id = job.account_id.clone();
-                    let success_message = job.message.clone();
-                    let success_step = job.step.clone();
-                    job.status = "running".into();
-                    job.step = "verify_refresh".into();
-                    job.finished_at = None;
-                    host::save(host, &queue, version).await?;
-                    let verified = verification::finish(host, &id, &current.snapshot).await;
-                    let (mut latest, version) = host::load(host).await?;
-                    match verified {
-                        Ok(()) => {
-                            let message =
-                                format!("{success_message}；本次原生 RT 刷新及保存已确认");
-                            latest
-                                .jobs
-                                .iter_mut()
-                                .find(|j| j.request_id == current.request_id)
-                                .ok_or_else(|| fault("授权任务记录未确认"))?
-                                .finish("success", &message);
-                            if success_step == "free" {
-                                latest
-                                    .jobs
-                                    .iter_mut()
-                                    .find(|j| j.request_id == current.request_id)
-                                    .ok_or_else(|| fault("授权任务记录未确认"))?
-                                    .step = "free".into();
-                            }
-                        }
-                        Err(error) => latest
-                            .jobs
-                            .iter_mut()
-                            .find(|j| j.request_id == current.request_id)
-                            .ok_or_else(|| fault("授权任务记录未确认"))?
-                            .finish(
-                                "review",
-                                &format!(
-                                    "{}；请核对已保存 RT 与账号启停，不会自动重放",
-                                    error.message
-                                ),
-                            ),
-                    }
-                    host::save(host, &latest, version).await?;
-                    return Ok(());
-                }
-            } else if current.snapshot["mailshopRt"] == true
-                && (now().saturating_sub(current.started) > 120000 || {
-                    let state = current
-                        .output
-                        .lock()
-                        .map_err(|_| fault("协议结果读取失败"))?;
-                    state.drained && state.result.is_none()
-                })
-            {
-                job.finish_without_mailshop_rt(
-                    "Mailshop RT 获取超时或进程退出，未写回，不会自动重试",
-                );
-            } else if now().saturating_sub(current.started) > 420000 {
-                let message = if job.cleanup_started {
-                    "授权或 RT 验证超时，账号保持暂停，请人工核对，不会自动重试"
-                } else {
-                    "协议登录超时，未自动重试"
-                };
-                job.finish(
-                    if job.cleanup_started {
-                        "review"
-                    } else {
-                        "failed"
-                    },
-                    message,
-                );
-            } else if current
-                .child
-                .try_wait()
-                .map_err(|_| fault("协议进程状态不可用"))?
-                .is_some()
-            {
-                // 子进程退出后继续等待读取协程排空，不能丢掉最后的 RT
-                let exhausted = {
-                    let data = current
-                        .output
-                        .lock()
-                        .map_err(|_| fault("协议结果读取失败"))?;
-                    data.drained && data.result.is_none()
-                };
-                if exhausted {
-                    let message = if job.cleanup_started {
-                        "授权进程异常结束，账号保持暂停，请核对已保存 RT 状态"
-                    } else {
-                        "协议进程已退出，未取得有效回调"
-                    };
-                    job.finish(
-                        if job.cleanup_started {
-                            "review"
-                        } else {
-                            "failed"
-                        },
-                        message,
-                    );
-                } else {
-                    self.worker = Some(current);
-                }
-            } else {
-                if current.snapshot["mailshopRt"] != true {
-                    job.step = current
-                        .output
-                        .lock()
-                        .map_err(|_| fault("协议进度读取失败"))?
-                        .step
-                        .clone();
-                }
-                self.worker = Some(current);
-            }
-            host::save(host, &queue, version).await?;
-            return Ok(());
+        let mut harvested = false;
+        while let Some(index) = self.find_ready_worker_index()? {
+            let current = self.workers.remove(index);
+            self.harvest_worker(host, current).await?;
+            harvested = true;
         }
-        onboarding::prune(self, &queue);
-        if !queue.has_active() {
-            self.reconcile_refreshed_free_accounts(host).await;
-        }
-        if queue.automation.enabled && !queue.has_active() {
-            let result = automatic::scan(host, &mut queue).await;
-            host::save(host, &queue, version).await?;
-            result?;
-            // 入队后读取新的状态版本，在本次通知内开始，不等待补偿计时器
+        if harvested {
             (queue, version) = host::load(host).await?;
         }
-        let queued = queue.jobs.iter().position(|job| job.status == "queued");
-        let next = match queued {
-            Some(position)
-                if onboarding::waits_for_authorization_batch(self, &queue, &queue.jobs[position]) =>
-            {
-                queue.take_next_pending(position).or(Some(position))
+        if !self.workers.is_empty() {
+            let mut step_changed = false;
+            for worker in &self.workers {
+                if worker.snapshot["mailshopRt"] == true {
+                    continue;
+                }
+                let step = worker
+                    .output
+                    .lock()
+                    .map_err(|_| fault("协议进度读取失败"))?
+                    .step
+                    .clone();
+                if !step.is_empty()
+                    && let Some(job) = queue
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.request_id == worker.request_id)
+                    && job.step != step
+                {
+                    job.step = step;
+                    step_changed = true;
+                }
             }
-            Some(position) => Some(position),
-            None => queue.take_next_pending(queue.jobs.len()),
-        };
-        if let Some(position) = next {
-            if onboarding::advance(self, host, &mut queue, version, position).await? {
-                return Ok(());
+            if step_changed {
+                host::save(host, &queue, version).await?;
+                (queue, version) = host::load(host).await?;
             }
+        }
+        onboarding::prune(self, &queue);
+        if !queue.has_active() && self.workers.is_empty() {
+            self.reconcile_refreshed_free_accounts(host).await;
+        }
+        let concurrency = control::concurrency(host, self.default_concurrency)
+            .await
+            .unwrap_or(self.default_concurrency)
+            .clamp(1, 16);
+        let active_manual = queue.jobs.iter().any(|j| j.active() && !j.automatic);
+        let active_auto = queue.jobs.iter().filter(|j| j.active() && j.automatic).count();
+        if queue.automation.enabled && !active_manual && active_auto < concurrency {
+            let scan_at = std::time::Instant::now();
+            if automatic_scan_due_with_backlog(
+                self.automatic_scan_at,
+                scan_at,
+                self.automatic_scan_backlog,
+            ) {
+                self.automatic_scan_at = Some(scan_at);
+                let result =
+                    automatic::scan(host, &self.directory_cache, &mut queue, concurrency).await;
+                host::save(host, &queue, version).await?;
+                let added = result?;
+                self.automatic_scan_backlog = added > 0;
+                // 入队后读取新的状态版本，在本次通知内开始，不等待补偿计时器
+                (queue, version) = host::load(host).await?;
+            }
+        }
+        if self.is_draining() {
+            return Ok(());
+        }
+        let limit = control::concurrency(host, self.default_concurrency)
+            .await
+            .unwrap_or(self.default_concurrency);
+        let mut started_any = false;
+        while self.workers.len() < limit {
+            if started_any && deadline.is_some_and(|stop| std::time::Instant::now() >= stop) {
+                break;
+            }
+            if started_any {
+                (queue, version) = host::load(host).await?;
+            }
+            let Some(position) = self.next_queued_position(&mut queue) else {
+                break;
+            };
+            if queue.jobs[position].import_info.is_some() {
+                // 仅当导入任务是「已有账号 RT 覆盖」且该账号正在被其他 worker 操作时才避免冲突；
+                // 新增账号导入可按全局 concurrency 并发拉起 worker 并行执行。
+                if onboarding::advance(self, host, &mut queue, version, position).await? {
+                    started_any = true;
+                    continue;
+                }
+            }
+            started_any = true;
             let retry_mailshop = !queue.jobs[position].automatic
                 && queue.permits_mailshop_retry(&queue.jobs[position].account_id);
             let job = &mut queue.jobs[position];
             let starting_request_id = job.request_id.clone();
+            let starting_account_id = job.account_id.clone();
+            let starting_is_import = job.import_info.is_some() || job.new_account;
             job.status = "running".into();
             job.step = "preparing".into();
             if job.import_info.is_none() {
@@ -1171,10 +1698,12 @@ impl Manager {
                 let start=admin(host,"POST","/api/admin/accounts/oauth/start",Some(json!({"provider":"openai","name":a["name"],"accountId":a["id"]}))).await?;
                 let flow=start["flowId"].as_str().ok_or_else(||fault("RS 授权流程无效"))?.to_owned();
                 let input=json!({"notes":a["notes"],"email":a["email"],"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"planType":a["planType"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"automatic":job.automatic,"recoverWorkspace":recover_workspace,"acceptCurrentProfile":accept_current_profile,"mailcomKey":self.mailcom_key.clone()});
-                self.runtime.start(input,flow,snapshot,job.request_id.clone()).await
+                self.runtime.start(input,flow,snapshot,job.request_id.clone(),starting_account_id,starting_is_import,Arc::clone(&self.worker_notify)).await
             }.await;
             match result {
-                Ok(worker) => self.worker = Some(worker),
+                Ok(worker) => {
+                    self.workers.push(worker);
+                }
                 Err(error) => {
                     let (mut latest, version) = host::load(host).await?;
                     latest
@@ -1184,12 +1713,47 @@ impl Manager {
                         .ok_or_else(|| fault("授权任务记录未确认"))?
                         .finish("failed", &error.message);
                     host::save(host, &latest, version).await?;
+                    let _ = summary::sync_from_queue(host, &latest, None, None).await;
                 }
             }
         }
         Ok(())
     }
 }
+
+pub(crate) async fn queue_payload(
+    host: &HostClient,
+    queue: &Queue,
+    view: Option<summary::SummaryView>,
+    default_concurrency: usize,
+) -> Result<Value, PluginFault> {
+    let mut value = serde_json::to_value(queue).map_err(|_| fault("任务编码失败"))?;
+    let summary_view = match view {
+        Some(view) => view,
+        None => summary::read_view(host, queue)
+            .await
+            .unwrap_or_else(|_| summary::build_view(&summary::SummaryState::default(), queue)),
+    };
+    let concurrency = control::concurrency(host, default_concurrency)
+        .await
+        .unwrap_or(default_concurrency);
+    if let Some(object) = value.as_object_mut() {
+        if let Some(batch) = summary_view.batch_summary {
+            object.insert(
+                "batchSummary".into(),
+                serde_json::to_value(batch).map_err(|_| fault("批次统计编码失败"))?,
+            );
+        }
+        object.insert(
+            "latestOutcomes".into(),
+            serde_json::to_value(summary_view.latest_outcomes)
+                .map_err(|_| fault("账号授权结果编码失败"))?,
+        );
+        object.insert("concurrency".into(), json!(concurrency));
+    }
+    Ok(value)
+}
+
 async fn handle(
     manager: &mut Manager,
     call: TypedCall<ManagementRequest>,
@@ -1199,7 +1763,7 @@ async fn handle(
             > if call.request.path == "api/submit" {
                 2097152
             } else if call.request.path == "api/import-line" {
-                524288
+                2 * 1024 * 1024
             } else {
                 16384
             }
@@ -1211,9 +1775,12 @@ async fn handle(
             return Err(fault("查询不能包含正文"));
         }
         return match call.request.path.as_str() {
-            "api/accounts" => rows(&call.host).await,
-            "api/jobs" => Ok(serde_json::to_value(host::load(&call.host).await?.0)
-                .map_err(|_| fault("任务编码失败"))?),
+            "api/accounts" => rows(&call.host, &manager.directory_cache).await,
+            "api/accounts-errors" => error_rows(&call.host).await,
+            "api/jobs" => {
+                let (queue, _) = host::load(&call.host).await?;
+                queue_payload(&call.host, &queue, None, manager.default_concurrency).await
+            }
             _ => Err(fault("路由不存在")),
         };
     }
@@ -1229,28 +1796,52 @@ async fn handle(
         return Ok(json!({"ready":true}));
     }
     if call.request.path == "api/import-line" {
-        return onboarding::submit(manager, &call).await;
+        manager.drain_until = None;
+        let reply = onboarding::submit(manager, &call).await;
+        if reply.is_ok() {
+            manager
+                .wake_requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            manager.worker_notify.notify_one();
+        }
+        return reply;
     }
     if call.request.path == "api/import" {
-        return onboarding::submit_legacy(manager, &call).await;
+        manager.drain_until = None;
+        let reply = onboarding::submit_legacy(manager, &call).await;
+        if reply.is_ok() {
+            manager
+                .wake_requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            manager.worker_notify.notify_one();
+        }
+        return reply;
     }
     let (mut queue, version) = host::load(&call.host).await?;
+    let mut submitted_batch: Option<(String, usize)> = None;
     match call.request.path.as_str() {
+        "api/enable" => {
+            let ids = enablement::enable(&call.host, &queue, &call.payload).await?;
+            manager.directory_cache.invalidate();
+            let mut payload =
+                queue_payload(&call.host, &queue, None, manager.default_concurrency).await?;
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("enabledAccountIds".into(), json!(ids));
+            }
+            return Ok(payload);
+        }
         "api/delete" => {
             let ids = deletion::remove(&call.host, &call.payload).await?;
+            manager.directory_cache.invalidate();
             let removed = queue
                 .jobs
                 .iter()
                 .filter(|j| ids.contains(&j.account_id))
                 .map(|j| j.request_id.as_str())
                 .collect::<std::collections::BTreeSet<_>>();
-            if manager
-                .worker
-                .as_ref()
-                .is_some_and(|w| removed.contains(w.request_id.as_str()))
-            {
-                manager.worker.take();
-            }
+            manager
+                .workers
+                .retain(|w| !removed.contains(w.request_id.as_str()) && !ids.contains(&w.account_id));
             queue.jobs.retain(|j| !ids.contains(&j.account_id));
             queue
                 .login_failure_history
@@ -1259,7 +1850,15 @@ async fn handle(
             host::save(&call.host, &queue, version).await.map_err(|_| {
                 fault("账号已从 RS 网关删除，但插件任务列表同步失败，请刷新核对；不会自动重复删除")
             })?;
-            return Ok(json!({"deletedAccountIds":ids,"jobs":queue.visible_jobs()}));
+            let view = summary::sync_from_queue(&call.host, &queue, None, Some(&ids))
+                .await
+                .ok();
+            let mut payload =
+                queue_payload(&call.host, &queue, view, manager.default_concurrency).await?;
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("deletedAccountIds".into(), json!(ids));
+            }
+            return Ok(payload);
         }
         "api/submit" => {
             let request: Submit =
@@ -1285,7 +1884,7 @@ async fn handle(
                 return Err(fault("账号或请求标识无效"));
             }
             if queue.contains_batch(&request.request_id) {
-                return Ok(json!({"jobs":queue.visible_jobs()}));
+                return queue_payload(&call.host, &queue, None, manager.default_concurrency).await;
             }
             if request
                 .account_ids
@@ -1294,6 +1893,8 @@ async fn handle(
             {
                 return Err(fault("选择的账号已有进行中的任务"));
             }
+            manager.drain_until = None;
+            let _ = summary::sync_from_queue(&call.host, &queue, None, None).await;
             let mut completed = queue.jobs.iter().filter(|job| !job.active()).count();
             queue.jobs.retain(|job| {
                 if !job.active() && completed > 100 {
@@ -1303,6 +1904,7 @@ async fn handle(
                     true
                 }
             });
+            submitted_batch = Some((request.request_id.clone(), request.account_ids.len()));
             queue.pending_batches.push(PendingBatch {
                 request_id: request.request_id,
                 account_ids: request.account_ids.into(),
@@ -1442,6 +2044,7 @@ async fn handle(
                 queue.automation.enabled = false;
             }
             queue.cancel_pending(request.request_id.as_deref());
+            queue.cancel_pending_imports(request.request_id.as_deref());
             for job in &mut queue.jobs {
                 if job.active()
                     && request
@@ -1455,13 +2058,7 @@ async fn handle(
                         "已取消，不会重新提交授权回调"
                     };
                     job.finish("cancelled", message);
-                    if manager
-                        .worker
-                        .as_ref()
-                        .is_some_and(|w| w.request_id == job.request_id)
-                    {
-                        manager.worker.take();
-                    }
+                    manager.workers.retain(|w| w.request_id != job.request_id);
                 }
             }
         }
@@ -1472,8 +2069,25 @@ async fn handle(
     } else {
         host::save(&call.host, &queue, version).await?;
     }
+    let view = summary::sync_from_queue(
+        &call.host,
+        &queue,
+        submitted_batch
+            .as_ref()
+            .map(|(id, count)| (id.as_str(), *count)),
+        None,
+    )
+    .await
+    .ok();
+    if matches!(call.request.path.as_str(), "api/submit" | "api/cancel") {
+        manager.directory_cache.invalidate();
+        manager
+            .wake_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        manager.worker_notify.notify_one();
+    }
     onboarding::prune(manager, &queue);
-    Ok(json!({"jobs":queue.visible_jobs()}))
+    queue_payload(&call.host, &queue, view, manager.default_concurrency).await
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1489,6 +2103,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(SessionError::Handshake.into());
     }
+    let directory_cache = DirectoryCache::new();
+    let management_cache = directory_cache.clone();
+    let automatic_scan_reset = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let default_concurrency =
+        control::normalize_concurrency(session.handshake().configuration["concurrency"].as_u64());
+    let worker_notify = Arc::new(tokio::sync::Notify::new());
+    let wake_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let manager = Arc::new(Mutex::new(Manager {
         imports: std::collections::VecDeque::new(),
         protected_management_url: session.handshake().configuration["protectedManagementUrl"]
@@ -1512,27 +2133,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
         runtime: worker::Runtime::new(),
-        worker: None,
+        workers: Vec::new(),
+        default_concurrency,
+        worker_notify: Arc::clone(&worker_notify),
+        wake_requested: Arc::clone(&wake_requested),
+        drain_until: None,
         recovered: false,
         next_refresh_group_check: None,
+        directory_cache,
+        automatic_scan_at: None,
+        automatic_scan_backlog: false,
+        had_active_jobs: None,
+        automatic_scan_reset: Arc::clone(&automatic_scan_reset),
     }));
     let background = Arc::clone(&manager);
     let shutdown = Arc::clone(&manager);
     let controls = Arc::new(Mutex::new(()));
     let executor = executor::Executor::new();
     let background_executor = Arc::clone(&executor);
+    let management_notify = Arc::clone(&worker_notify);
+    let management_wake = Arc::clone(&wake_requested);
+    let reconcile_notify = Arc::clone(&worker_notify);
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .management(registration(), move |call| {
             let manager = Arc::clone(&manager);
             let controls = Arc::clone(&controls);
             let executor = Arc::clone(&executor);
+            let directory_cache = management_cache.clone();
+            let automatic_scan_reset = Arc::clone(&automatic_scan_reset);
+            let management_notify = Arc::clone(&management_notify);
+            let management_wake = Arc::clone(&management_wake);
             async move {
                 let result = if call.request.path == "api/accounts"
                     && call.request.method == "GET"
                     && call.payload.is_empty()
                     && call.request.query.is_empty()
                 {
-                    rows(&call.host).await
+                    rows(&call.host, &directory_cache).await
+                } else if call.request.path == "api/accounts-errors"
+                    && call.request.method == "GET"
+                    && call.payload.is_empty()
+                    && call.request.query.is_empty()
+                {
+                    error_rows(&call.host).await
                 } else if call.request.path == "api/tick" {
                     // Browser requests may be cancelled when a frame closes. Native
                     // operations belong to the independent maintenance lifecycle.
@@ -1548,20 +2191,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && call.request.query.is_empty()
                 {
                     executor.status(&call.host).await
-                } else if call.request.path == "api/automation" || call.request.path == "api/jobs" {
+                } else if call.request.path == "api/automation"
+                    || call.request.path == "api/concurrency"
+                    || call.request.path == "api/jobs"
+                {
                     let _control = controls.lock().await;
-                    control::handle(call).await
+                    let automation = call.request.path == "api/automation";
+                    let concurrency = call.request.path == "api/concurrency";
+                    let reply = control::handle(call, default_concurrency).await;
+                    if automation {
+                        automatic_scan_reset.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if concurrency && reply.is_ok() {
+                        management_wake.store(true, std::sync::atomic::Ordering::SeqCst);
+                        management_notify.notify_one();
+                    }
+                    reply
                 } else {
                     let mut manager = manager.lock().await;
                     if call.request.method == "GET" {
                         handle(&mut manager, call).await
-                    } else if call.request.path == "api/standby"
-                        && call.payload == b"{}"
-                        && call.request.query.is_empty()
-                    {
-                        if manager.worker.is_some() || !manager.imports.is_empty() {
-                            Err(fault("本宿主仍有授权工作，不能交接执行权"))
+                    } else if call.request.path == "api/standby" && call.request.query.is_empty() {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct StandbyRequest {
+                            #[serde(default)]
+                            drain: bool,
+                        }
+                        let request: StandbyRequest = serde_json::from_slice(&call.payload)
+                            .map_err(|_| fault("待命参数无效"))?;
+                        if !manager.workers.is_empty() || !manager.imports.is_empty() {
+                            if request.drain {
+                                manager.drain_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(180),
+                                );
+                                manager
+                                    .wake_requested
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                manager.worker_notify.notify_one();
+                                Err(fault(&format!(
+                                    "本宿主仍有 {} 个授权任务执行中，已停止启动新任务，等待当前任务自然完成",
+                                    manager.workers.len()
+                                        + usize::from(!manager.imports.is_empty())
+                                )))
+                            } else {
+                                Err(fault("本宿主仍有授权工作，不能交接执行权"))
+                            }
                         } else {
+                            manager.drain_until = None;
                             executor.standby(&call.host).await
                         }
                     } else {
@@ -1569,12 +2247,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let tick = call.request.path == "api/tick";
                         let allow_idle_takeover = matches!(
                             call.request.path.as_str(),
-                            "api/import-line" | "api/import" | "api/submit"
+                            "api/import-line" | "api/import" | "api/submit" | "api/enable"
                         );
                         let result = executor
                             .run(&host, allow_idle_takeover, handle(&mut manager, call))
                             .await;
-                        if manager.worker.is_none() && manager.imports.is_empty() {
+                        if manager.workers.is_empty() && manager.imports.is_empty() {
                             // Do not leave an idle 120-second lease that makes
                             // the current formal entry appear to be on another host.
                             let _ = executor.release(&host).await;
@@ -1586,7 +2264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if matches!(&other, Ok(None))
                                     || matches!(&other, Err(error) if tick || error.code == gateway_plugin_sdk::ErrorCode::Conflict)
                                 {
-                                    manager.worker.take();
+                                    manager.workers.clear();
                                     manager.imports.clear();
                                     manager.recovered = false;
                                 }
@@ -1617,18 +2295,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on(methods::RECONCILE, move |call| {
             let manager = Arc::clone(&background);
             let executor = Arc::clone(&background_executor);
+            let worker_notify = Arc::clone(&reconcile_notify);
             async move {
-                if let Ok(mut manager) = manager.try_lock() {
-                    let result = executor.run(&call.host, false, manager.tick(&call.host)).await;
-                    if !matches!(&result, Ok(Some(()))) {
-                        manager.worker.take();
-                        manager.imports.clear();
-                        manager.recovered = false;
+                let started = std::time::Instant::now();
+                let budget_ms = call.context.timeout_ms;
+                let pump_stop = if budget_ms >= 30_000 {
+                    let margin_ms = (budget_ms / 3).clamp(10_000, 35_000);
+                    let run_ms = budget_ms.saturating_sub(margin_ms).min(80_000);
+                    Some(started + std::time::Duration::from_millis(run_ms))
+                } else {
+                    None
+                };
+                let mut first_pass = true;
+                let mut last_tick_at = started;
+                loop {
+                    let should_continue = {
+                        let lock_result = if first_pass {
+                            manager.try_lock().ok()
+                        } else {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                manager.lock(),
+                            )
+                            .await
+                            .ok()
+                        };
+                        let Some(mut guard) = lock_result else {
+                            if first_pass {
+                                return Ok(TypedReply::new(Empty {}));
+                            }
+                            if pump_stop.is_some_and(|stop| std::time::Instant::now() < stop) {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                continue;
+                            }
+                            break;
+                        };
+                        let run_now = first_pass
+                            || guard.needs_pump_tick()
+                            || last_tick_at.elapsed() >= std::time::Duration::from_secs(12);
+                        first_pass = false;
+                        if run_now {
+                            last_tick_at = std::time::Instant::now();
+                            let result = executor
+                                .run(&call.host, false, guard.tick(&call.host, pump_stop))
+                                .await;
+                            if !matches!(&result, Ok(Some(()))) {
+                                guard.workers.clear();
+                                guard.imports.clear();
+                                guard.recovered = false;
+                            }
+                            if guard.workers.is_empty() && guard.imports.is_empty() {
+                                let _ = executor.release(&call.host).await;
+                            }
+                            result?;
+                        }
+                        !guard.workers.is_empty() || guard.automatic_scan_backlog
+                    };
+                    if !should_continue {
+                        break;
                     }
-                    if manager.worker.is_none() && manager.imports.is_empty() {
-                        let _ = executor.release(&call.host).await;
+                    let Some(stop) = pump_stop else {
+                        break;
+                    };
+                    let now = std::time::Instant::now();
+                    if now >= stop {
+                        break;
                     }
-                    result?;
+                    let wait = (stop - now).min(std::time::Duration::from_secs(2));
+                    let _ = tokio::time::timeout(wait, worker_notify.notified()).await;
                 }
                 Ok(TypedReply::new(Empty {}))
             }
@@ -1637,7 +2371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = session.run(plugin).await;
     // SDK 生命周期线程可能仍持有处理器，退出前显式回收子进程和运行目录
     let mut manager = shutdown.lock().await;
-    if let Some(mut worker) = manager.worker.take() {
+    for mut worker in manager.workers.drain(..) {
         let _ = worker.child.kill().await;
     }
     let cleanup = manager.runtime.cleanup();
@@ -1851,5 +2585,85 @@ mod tests {
         assert_eq!(row["usage"]["lastUsedAtDisplay"], "3分钟前");
         assert!(!row.to_string().contains("excluded"));
         assert!(account_row(&json!({}), vec![])["manualExpiresAt"].is_null());
+    }
+
+    #[test]
+    fn exact_email_lookup_ignores_case_and_partial_hits() {
+        let account = json!({"id":"a","email":"User@Example.com"});
+        assert!(account_email_matches(&account, "user@example.COM"));
+        assert!(!account_email_matches(&account, "user@example.com.au"));
+        assert!(!account_email_matches(
+            &json!({"id":"b","email":"other@example.com"}),
+            "user@example.com"
+        ));
+    }
+
+    #[tokio::test]
+    async fn directory_cache_singleflights_and_invalidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = DirectoryCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = Arc::clone(&calls);
+        let second_calls = Arc::clone(&calls);
+        let first = cache.get_or_load(async {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok::<Vec<Value>, PluginFault>(vec![json!({"id":"a"})])
+        });
+        let second = cache.get_or_load(async {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<Vec<Value>, PluginFault>(vec![json!({"id":"b"})])
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.unwrap()[0]["id"], "a");
+        assert_eq!(second.unwrap()[0]["id"], "a");
+
+        cache.invalidate();
+        let third = cache
+            .get_or_load(async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<Vec<Value>, PluginFault>(vec![json!({"id":"c"})])
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(third[0]["id"], "c");
+    }
+
+    #[test]
+    fn background_scan_is_rate_limited_to_five_minutes() {
+        let now = std::time::Instant::now();
+        assert!(automatic_scan_due(None, now));
+        assert!(!automatic_scan_due(
+            Some(now),
+            now + std::time::Duration::from_secs(299)
+        ));
+        assert!(automatic_scan_due(
+            Some(now),
+            now + std::time::Duration::from_secs(300)
+        ));
+        assert!(!automatic_scan_due_with_backlog(
+            Some(now),
+            now + std::time::Duration::from_secs(14),
+            true
+        ));
+        assert!(automatic_scan_due_with_backlog(
+            Some(now),
+            now + std::time::Duration::from_secs(15),
+            true
+        ));
+    }
+
+    #[test]
+    fn error_first_account_route_is_registered_and_read_only() {
+        let route = registration()
+            .routes
+            .into_iter()
+            .find(|route| route.path == "api/accounts-errors")
+            .expect("missing error-first account route");
+        assert_eq!(route.method, "GET");
+        assert!(route.request_content_types.is_empty());
     }
 }

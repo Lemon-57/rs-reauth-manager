@@ -17,7 +17,8 @@ const original = snapshot()
 const encode = body => ({ status: 200, contentType: 'application/json', body: new TextEncoder().encode(JSON.stringify(body)).buffer })
 let state, mutations = 0
 globalThis.window = { codexProxyPlugin: { version: 2, theme: 'dark', request: async input => {
-  if (input.path === 'api/accounts') return encode({ accounts })
+  if (input.path === 'api/accounts-errors') return encode({ accounts: accounts.filter(a => a.status === 'error'), complete: false })
+  if (input.path === 'api/accounts') return encode({ accounts, complete: true })
   if (input.path === 'api/jobs') return encode({ jobs, loginFailures: Object.keys(details), loginFailureDetails: details, automation: { enabled: false } })
   if (input.path === 'api/tick') return encode({ ok: true })
   if (input.path === 'api/submit') {

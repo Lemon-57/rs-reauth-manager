@@ -158,7 +158,8 @@ pub(crate) async fn replace_rt(
             .map_err(|error| fault(&format!("RT 已写回，{}", error.message)))?;
     }
     let final_account = detail(host, id).await?;
-    if settings(&final_account) != expected || final_account["outboundProxyId"] != before["outboundProxyId"]
+    if settings(&final_account) != expected
+        || final_account["outboundProxyId"] != before["outboundProxyId"]
         || final_account["_credentialRevision"].as_u64() != Some(next)
         || final_account["_credentialState"] != "ready"
         || (mode == RtReplacementMode::Mailshop
@@ -426,7 +427,8 @@ pub async fn complete(
             "暂停后账号配置、凭据或在途状态变化，未提交原生完成接口",
         ));
     }
-    let mut completion = json!({"provider":"openai","flowId":snapshot["flowId"],"callbackUrl":callback});
+    let mut completion =
+        json!({"provider":"openai","flowId":snapshot["flowId"],"callbackUrl":callback});
     if accept_current_profile {
         completion["expectedIdentityRevision"] = json!(old.credential_revision);
     }
@@ -476,7 +478,8 @@ pub async fn complete(
     let mut token_binding = original.clone();
     if accept_current_profile {
         token_binding["accountId"] = json!(actual);
-        token_binding["planType"] = identity["https://api.openai.com/auth"]["chatgpt_plan_type"].clone();
+        token_binding["planType"] =
+            identity["https://api.openai.com/auth"]["chatgpt_plan_type"].clone();
     }
     let mut checked = output.clone();
     checked["event"] = json!(if event == "complete" {
@@ -569,9 +572,11 @@ pub async fn complete(
         )
         .await?;
         if grouped["planType"].as_str().is_some_and(|plan| {
-            plan.trim().eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
+            plan.trim()
+                .eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
         }) {
-            crate::grouping::assign(host, &job.account_id, &grouped, saved.credential_revision).await?
+            crate::grouping::assign(host, &job.account_id, &grouped, saved.credential_revision)
+                .await?
         } else {
             grouped
         }
@@ -580,9 +585,19 @@ pub async fn complete(
         crate::grouping::assign(host, &job.account_id, &expected, saved.credential_revision).await?
     };
     let expected = if job.import_info.is_some() {
-        crate::import_profile::apply_details(host, &Value::Null, &job.account_id, &expected,
-            saved.credential_revision, job.started_at.ok_or_else(|| fault("导入开始时间缺失，账号保持暂停"))?).await?
-    } else { expected };
+        crate::import_profile::apply_details(
+            host,
+            &Value::Null,
+            &job.account_id,
+            &expected,
+            saved.credential_revision,
+            job.started_at
+                .ok_or_else(|| fault("导入开始时间缺失，账号保持暂停"))?,
+        )
+        .await?
+    } else {
+        expected
+    };
     let recovered_team = recovered && crate::grouping::team(&expected);
     let free = free || (recovered && !recovered_team);
     let resume = (team || recovered_team || (!free && !forced && original["enabled"] == true))
@@ -599,7 +614,8 @@ pub async fn complete(
     } else if forced {
         "管理员已确认，原生工作区授权已保存，已停止调度"
     } else if accept_current_profile
-        && (expected["accountId"] != original["accountId"] || expected["planType"] != original["planType"])
+        && (expected["accountId"] != original["accountId"]
+            || expected["planType"] != original["planType"])
     {
         "RS 原生 OAuth 已写回同一账号的 RT，套餐及工作区按新凭据确认"
     } else {
@@ -741,11 +757,19 @@ async fn complete_new_account(
     .await?;
     snapshot["postAuthorizationSettings"] = verified_settings;
     let paid = account["planType"].as_str().is_some_and(paid_import_plan);
-    snapshot["resumeEnabled"] = json!(paid);
+    let grouped_free = !paid
+        && (crate::import_profile::free_default_profile(&snapshot["postAuthorizationSettings"])
+            .is_some()
+            || snapshot["postAuthorizationSettings"]["groups"]
+                .as_array()
+                .is_some_and(|groups| !groups.is_empty()));
+    snapshot["resumeEnabled"] = json!(paid || grouped_free);
     snapshot["authorizedCredentialRevision"] = json!(credential.credential_revision);
     Ok((
         if paid {
             "RS 原生 OAuth 已创建并保存付费账号 RT，备注与分组已读回确认".into()
+        } else if grouped_free {
+            "RS 原生 OAuth 已创建并保存 Free RT，默认分组已读回确认".into()
         } else {
             "RS 原生 OAuth 已保存 Free RT，未发现唯一 Team 成员资格，账号保持暂停".into()
         },
@@ -770,7 +794,10 @@ mod tests {
                 &account
             ));
         }
-        assert!(!super::new_account_workspace_matches(&json!({}), &json!({})));
+        assert!(!super::new_account_workspace_matches(
+            &json!({}),
+            &json!({})
+        ));
     }
 
     #[test]

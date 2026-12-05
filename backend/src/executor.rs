@@ -65,7 +65,11 @@ impl Executor {
             serde_json::from_value(reply.result).map_err(|_| fault("执行权保存未确认"))?;
         Ok(())
     }
-    async fn acquire(&self, host: &HostClient, allow_idle_takeover: bool) -> Result<bool, PluginFault> {
+    async fn acquire(
+        &self,
+        host: &HostClient,
+        allow_idle_takeover: bool,
+    ) -> Result<bool, PluginFault> {
         if self.standby.load(Ordering::SeqCst) {
             return Ok(false);
         }

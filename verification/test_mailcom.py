@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'protocol'))
-from mailcom import MailcomClient, MailcomError, extract_code, mailbox_password  # noqa: E402
+from mailcom import MailcomClient, MailcomError, MicrosoftRtClient, extract_code, mailbox_password, msrt_credentials  # noqa: E402
 
 
 class MailcomHandler(BaseHTTPRequestHandler):
@@ -69,6 +69,58 @@ class MailcomTests(unittest.TestCase):
         self.assertEqual(mailbox_password('a@gmx.com----gpt----mailbox----GEZDGNBVGY3TQOJQ', 'a@gmx.com'), 'mailbox')
         self.assertIsNone(mailbox_password('a@gmx.com----gpt----GEZDGNBVGY3TQOJQ', 'a@gmx.com'))
         self.assertIsNone(mailbox_password('b@gmx.com----gpt----mailbox----GEZDGNBVGY3TQOJQ', 'a@gmx.com'))
+
+    def test_five_field_msrt_credentials_and_graph_code_extraction(self):
+        notes = 'demo@outlook.com----gptpass----9e5f94bc-e8a4-4e73-b8be-63364c29d753----M.C526_BL2.0.U.RT----GEZDGNBVGY3TQOJQ'
+        self.assertEqual(
+            msrt_credentials(notes, 'demo@outlook.com'),
+            ('9e5f94bc-e8a4-4e73-b8be-63364c29d753', 'M.C526_BL2.0.U.RT'),
+        )
+        self.assertIsNone(msrt_credentials('demo@outlook.com----gptpass----mailbox----GEZDGNBVGY3TQOJQ', 'demo@outlook.com'))
+
+        class GraphHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+            def do_POST(self):
+                raw = json.dumps({'access_token': 'ms-at-1', 'expires_in': 3600}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                raw = json.dumps({
+                    'value': [{
+                        'id': 'graph-msg-1',
+                        'subject': 'Your OpenAI code is 842913',
+                        'from': {'emailAddress': {'name': 'OpenAI', 'address': 'noreply@tm.openai.com'}},
+                        'receivedDateTime': '2026-11-29T12:00:00Z',
+                        'body': {'contentType': 'text', 'content': 'Your OpenAI verification code is 842913.'},
+                    }]
+                }).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), GraphHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            client = MicrosoftRtClient(
+                'demo@outlook.com',
+                '9e5f94bc-e8a4-4e73-b8be-63364c29d753',
+                'M.C526_BL2.0.U.RT',
+                token_url=f'http://127.0.0.1:{srv.server_port}/token',
+                graph_url=f'http://127.0.0.1:{srv.server_port}/messages?top={{limit}}',
+            )
+            code = client.wait_for_new_verification_code('demo@outlook.com', timeout=5)
+            self.assertEqual(code, '842913')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
 
     def test_api_uses_header_key_and_extracts_verification_code(self):
         MailcomHandler.messages = [{

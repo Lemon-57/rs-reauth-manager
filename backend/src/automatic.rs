@@ -83,7 +83,7 @@ impl Automation {
         }) {
             if uncertain(job) || (job.automatic && job.status == "failed") {
                 if !self.attempts.contains_key(&job.account_id) {
-                    if self.attempts.len() >= 1000 {
+                    if self.attempts.len() >= MAX_ATTEMPTS {
                         return Err(fault("自动授权尝试记录已满，请人工核对"));
                     }
                     self.attempts.insert(
@@ -122,6 +122,23 @@ impl Automation {
         Ok(())
     }
     pub fn observe(&mut self, accounts: &[Value]) {
+        let live: std::collections::HashSet<&str> = accounts
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        let timestamp = now();
+        self.attempts.retain(|id, attempt| {
+            if !live.contains(id.as_str()) {
+                return false;
+            }
+            if attempt.recovered
+                && !attempt.requires_review
+                && timestamp.saturating_sub(attempt.at) >= COOLDOWN_MS
+            {
+                return false;
+            }
+            true
+        });
         for a in accounts {
             if (a["status"] == "normal"
                 || (a["enabled"] == false
@@ -138,7 +155,7 @@ impl Automation {
     pub fn permitted(&self, id: &str, timestamp: u64) -> bool {
         self.attempts.get(id).is_none_or(|a| {
             !a.requires_review && a.recovered && timestamp.saturating_sub(a.at) >= COOLDOWN_MS
-        }) && (self.attempts.contains_key(id) || self.attempts.len() < 1000)
+        }) && (self.attempts.contains_key(id) || self.attempts.len() < MAX_ATTEMPTS)
     }
 
     fn observe_success(&mut self, id: &str, records: &Value, timestamp: u64) {
@@ -305,12 +322,17 @@ pub fn status(a: &Value, queue: &Queue, timestamp: u64) -> Option<Value> {
     Some(serde_json::json!({"code":code,"label":label,"message":message}))
 }
 
-pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<(), PluginFault> {
+pub async fn scan(
+    host: &HostClient,
+    directory: &crate::DirectoryCache,
+    queue: &mut Queue,
+    limit: usize,
+) -> Result<usize, PluginFault> {
     let timestamp = now();
     if !queue.automation.enabled {
-        return Ok(());
+        return Ok(0);
     }
-    let mut accounts = crate::directory(host).await?;
+    let mut accounts = directory.get(host).await?.as_ref().clone();
     queue.automation.observe_jobs(&queue.jobs, timestamp)?;
     // 暂停不等于凭据已恢复，只为待观察的暂停账号读取原生凭据终态
     for summary in &mut accounts {
@@ -328,14 +350,25 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<(), PluginFaul
     }
     queue.automation.observe(&accounts);
     // 手动队列优先，每次巡检最多加入一个账号
-    if queue.has_active() {
-        return Ok(());
+    let target = limit.clamp(1, 16);
+    let active_manual = queue.jobs.iter().any(|j| j.active() && !j.automatic);
+    if active_manual {
+        return Ok(0);
     }
+    let active_auto = queue.jobs.iter().filter(|j| j.active() && j.automatic).count();
+    if active_auto >= target {
+        return Ok(0);
+    }
+    let mut added = 0usize;
+    let slots = target - active_auto;
     observe_recovery(host, queue, &accounts, timestamp).await;
     for summary in accounts.iter().filter(|a| prepared(a)) {
         let id = summary["id"]
             .as_str()
             .ok_or_else(|| fault("自动授权账号标识无效"))?;
+        if queue.jobs.iter().any(|j| j.active() && j.account_id == id) {
+            continue;
+        }
         if !queue.automation.permitted(id, timestamp) {
             continue;
         }
@@ -344,7 +377,7 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<(), PluginFaul
             continue;
         }
         if !crate::control::enabled(host, queue.automation.enabled).await? {
-            return Ok(());
+            return Ok(added);
         }
         queue.automation.attempts.insert(
             id.into(),
@@ -381,9 +414,12 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<(), PluginFaul
             import_info: None,
             implementation_version: None,
         });
-        break;
+        added += 1;
+        if added >= slots {
+            break;
+        }
     }
-    Ok(())
+    Ok(added)
 }
 
 #[cfg(test)]
@@ -536,3 +572,4 @@ mod tests {
         assert!(!restored.permitted("a", timestamp));
     }
 }
+const MAX_ATTEMPTS: usize = 5000;

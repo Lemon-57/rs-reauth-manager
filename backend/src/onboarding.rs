@@ -1,6 +1,6 @@
 //! 导入格式校验与本机受保护管理传输，敏感内容仅在进程内存中保存
 use crate::{
-    ImportInfo, Job, Manager, Queue, detail, directory,
+    ImportInfo, Job, Manager, Queue, account_email_matches, accounts_by_email, detail,
     host::{fault, now},
     import_notes_valid, recovery, require_idle, settings,
 };
@@ -13,7 +13,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
-const MAX_PENDING_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMPORT_LINES: usize = 1000;
+const MAX_IMPORT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -63,19 +65,23 @@ impl Input {
 
 pub fn parse(line: &str) -> Result<Input, PluginFault> {
     let fields: Vec<_> = line.trim().split("----").collect();
-    if !matches!(fields.len(), 3..=5)
+    if !matches!(fields.len(), 3..=6)
         || fields
             .iter()
             .any(|v| v.is_empty() || v.chars().any(char::is_control))
     {
         return Err(fault(
-            "请输入 邮箱----密码----[邮箱密码----]2FA[----RT]，方括号内为可选字段",
+            "请输入 邮箱----密码----[邮箱密码----]2FA[----RT] 或 邮箱----密码----邮箱ID----邮箱RT----2FA[----RT]",
         ));
     }
     let email = fields[0].trim().to_owned();
     let note_fields = match fields.len() {
         3 => 3,
-        5 => 4,
+        6 if crate::totp_valid(fields[4]) => 5,
+        6 => return Err(fault("未识别到有效 2FA 密钥，请核对六字段顺序")),
+        5 if crate::totp_valid(fields[4]) => 5,
+        5 if crate::totp_valid(fields[3]) => 4,
+        5 => return Err(fault("未识别到有效 2FA 密钥，请核对五字段顺序")),
         4 if crate::totp_valid(fields[3]) => 4,
         4 if crate::totp_valid(fields[2]) => 3,
         4 => return Err(fault("未识别到有效 2FA 密钥，请核对字段顺序")),
@@ -243,7 +249,10 @@ async fn request_inner(
     }
     if !(200..300).contains(&status) || result["code"] != 200 {
         if allow_rt_fallback
-            && matches!(path, "/api/admin/accounts/import" | "/_management/import-operation")
+            && matches!(
+                path,
+                "/api/admin/accounts/import" | "/_management/import-operation"
+            )
             && let Some(reason) = invalid_rt_reason(status, &result)
         {
             return Ok(ImportReply::InvalidRt(reason.to_owned()));
@@ -342,7 +351,7 @@ pub fn batch_id(request_id: &str) -> Result<String, PluginFault> {
 }
 
 pub fn parse_lines(text: &str) -> Result<Vec<(usize, Input)>, PluginFault> {
-    if text.len() > 500 * 1024 {
+    if text.len() > MAX_IMPORT_TEXT_BYTES {
         return Err(fault("本批内容过长，请拆分提交"));
     }
     let mut entries = Vec::new();
@@ -350,6 +359,9 @@ pub fn parse_lines(text: &str) -> Result<Vec<(usize, Input)>, PluginFault> {
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
+        }
+        if entries.len() >= MAX_IMPORT_LINES {
+            return Err(fault("单批导入最多支持 1000 行，请拆分提交"));
         }
         let input = parse(line).map_err(|_| {
             fault(&format!(
@@ -399,12 +411,23 @@ fn job(request_id: String, line: usize, email: &str) -> Job {
     }
 }
 
+pub(crate) fn queued_import_job(request_id: String, item: &crate::PendingImportItem) -> Job {
+    let mut queued = job(request_id, item.line, &item.email);
+    queued.started_at = item.started_at;
+    if let Some(info) = queued.import_info.as_mut() {
+        info.rt_update = item.rt_update;
+        info.native_start_id = item.native_start_id.clone();
+    }
+    queued
+}
+
 pub fn prune(manager: &mut Manager, queue: &Queue) {
     manager.imports.retain(|p| {
         queue
             .jobs
             .iter()
             .any(|j| j.request_id == p.request_id && j.active())
+            || queue.has_pending_import_request(&p.request_id)
     });
 }
 
@@ -416,7 +439,10 @@ pub fn waits_for_authorization_batch(manager: &Manager, queue: &Queue, job: &Job
         .is_some_and(|pending| {
             queue.pending_batches.iter().any(|batch| {
                 !batch.account_ids.is_empty()
-                    && pending.batch.prior_authorization_batches.contains(&batch.request_id)
+                    && pending
+                        .batch
+                        .prior_authorization_batches
+                        .contains(&batch.request_id)
             })
         })
 }
@@ -470,10 +496,7 @@ fn failed_native_start_id(queue: &Queue, input: &Input) -> Option<String> {
         if job.new_account {
             return (job.status == "failed").then(|| start_id.clone());
         }
-        if !matches!(
-            job.status.as_str(),
-            "review" | "interrupted" | "cancelled"
-        ) {
+        if !matches!(job.status.as_str(), "review" | "interrupted" | "cancelled") {
             return None;
         }
     }
@@ -573,6 +596,7 @@ async fn enqueue(
         .jobs
         .iter()
         .any(|job| job.request_id == prefix || !legacy && job.request_id.starts_with(&row_prefix))
+        || queue.pending_imports.iter().any(|batch| batch.prefix == prefix)
     {
         return Ok(json!({"jobs":queue.visible_jobs()}));
     }
@@ -581,7 +605,10 @@ async fn enqueue(
         .iter()
         .map(|pending| pending.input.bytes())
         .sum::<usize>();
-    let submitted_bytes = entries.iter().map(|(_, input)| input.bytes()).sum::<usize>();
+    let submitted_bytes = entries
+        .iter()
+        .map(|(_, input)| input.bytes())
+        .sum::<usize>();
     if waiting_bytes + submitted_bytes > MAX_PENDING_INPUT_BYTES {
         return Err(fault("待导入资料已达队列容量，本批未提交，请稍后再提交"));
     }
@@ -591,21 +618,54 @@ async fn enqueue(
         .filter(|job| job.active())
         .filter_map(|job| job.import_info.as_ref())
         .map(|info| info.email.to_ascii_lowercase())
+        .chain(queue.pending_imports.iter().flat_map(|batch| {
+            batch
+                .items
+                .iter()
+                .map(|item| item.email.to_ascii_lowercase())
+        }))
         .collect::<BTreeSet<_>>();
     for (line, input) in &entries {
         if queued_emails.contains(&input.email.to_ascii_lowercase()) {
-            return Err(fault(&format!("第 {line} 行邮箱已有导入排队或处理中，本批未提交")));
+            return Err(fault(&format!(
+                "第 {line} 行邮箱已有导入排队或处理中，本批未提交"
+            )));
         }
     }
     let transport = transport(call, &manager.protected_management_url)?;
-    let rows = directory(&call.host).await?;
     let mut targets = Vec::with_capacity(entries.len());
+    // 批量导入（>5 行）一次拉取账号目录建本地邮箱索引，避免 1000 行串行 1000 次 HTTP 搜索超时
+    let directory_by_email: Option<std::collections::HashMap<String, Vec<Value>>> =
+        if entries.len() > 5 {
+            let directory = manager.directory_cache.get(&call.host).await?;
+            let mut index: std::collections::HashMap<String, Vec<Value>> =
+                std::collections::HashMap::with_capacity(directory.len());
+            for account in directory.iter() {
+                if !legacy && account["provider"] != "openai" {
+                    continue;
+                }
+                if let Some(email) = account["email"].as_str() {
+                    index
+                        .entry(email.to_ascii_lowercase())
+                        .or_default()
+                        .push(account.clone());
+                }
+            }
+            Some(index)
+        } else {
+            None
+        };
     for (line, input) in &entries {
+        let lowered = input.email.to_ascii_lowercase();
+        let rows_owned;
+        let rows: &[Value] = if let Some(index) = &directory_by_email {
+            index.get(&lowered).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            rows_owned = accounts_by_email(&call.host, &input.email).await?;
+            &rows_owned
+        };
         let mut matches = rows.iter().filter(|a| {
-            (legacy || a["provider"] == "openai")
-                && a["email"]
-                    .as_str()
-                    .is_some_and(|v| v.eq_ignore_ascii_case(&input.email))
+            (legacy || a["provider"] == "openai") && account_email_matches(a, &input.email)
         });
         let Some(row) = matches.next() else {
             targets.push(None);
@@ -615,16 +675,19 @@ async fn enqueue(
             return Err(fault(&format!("第 {line} 行邮箱对应多个账号，本批未提交")));
         }
         if input.refresh_token.is_none() {
-            return Err(fault(&format!("第 {line} 行账号已存在，重复导入必须提供 RT，本批未提交")));
+            return Err(fault(&format!(
+                "第 {line} 行账号已存在，重复导入必须提供 RT，本批未提交"
+            )));
         }
         let id = row["id"].as_str().unwrap_or_default();
         let account = detail(&call.host, id).await?;
-        validate_rt_target(&account, &input.email).map_err(|error| {
-            fault(&format!("第 {line} 行：{}，本批未提交", error.message))
-        })?;
+        validate_rt_target(&account, &input.email)
+            .map_err(|error| fault(&format!("第 {line} 行：{}，本批未提交", error.message)))?;
         targets.push(Some(ExistingRt {
             account_id: id.to_owned(),
-            revision: account["_credentialRevision"].as_u64().filter(|revision| *revision > 0)
+            revision: account["_credentialRevision"]
+                .as_u64()
+                .filter(|revision| *revision > 0)
                 .ok_or_else(|| fault("现有账号凭据版本未确认，本批未提交"))?,
         }));
     }
@@ -637,9 +700,19 @@ async fn enqueue(
             let previous_failed_start = failed_native_start_id(&queue, input);
             let recovered = recover_start_id(&queue, input)
                 .filter(|id| Some(id) != previous_failed_start.as_ref());
-            let started = recovered.as_ref().and_then(|id| queue.jobs.iter().rev().find(|job|
-                job.import_info.as_ref().and_then(|info| info.native_start_id.as_ref()) == Some(id))
-                .and_then(|job| job.started_at));
+            let started = recovered.as_ref().and_then(|id| {
+                queue
+                    .jobs
+                    .iter()
+                    .rev()
+                    .find(|job| {
+                        job.import_info
+                            .as_ref()
+                            .and_then(|info| info.native_start_id.as_ref())
+                            == Some(id)
+                    })
+                    .and_then(|job| job.started_at)
+            });
             (
                 recovered.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 started,
@@ -650,13 +723,14 @@ async fn enqueue(
     // 整批校验通过后一次持久化非敏感意图，敏感输入仅留在当前进程内存
     let single = entries.len() == 1;
     let mut pending = Vec::new();
-    let mut remove = (queue.jobs.len() + entries.len()).saturating_sub(200);
+    let mut completed = queue.jobs.iter().filter(|job| !job.active()).count();
     queue.jobs.retain(|job| {
-        if !job.active() && remove > 0 {
-            remove -= 1;
-            return false;
+        if !job.active() && completed > 100 {
+            completed -= 1;
+            false
+        } else {
+            true
         }
-        true
     });
     let context = Arc::new(BatchContext {
         prior_authorization_batches: queue
@@ -670,6 +744,7 @@ async fn enqueue(
         concurrency_limit,
         weight,
     });
+    let mut compact_items = std::collections::VecDeque::with_capacity(entries.len());
     for (((line, input), (nonce, started, previous_failed_start)), existing) in
         entries.into_iter().zip(nonces).zip(targets)
     {
@@ -678,15 +753,13 @@ async fn enqueue(
         } else {
             format!("{prefix}:{line}")
         };
-        let mut queued = job(request_id.clone(), line, &input.email);
-        queued.started_at = started;
-        if existing.is_some() {
-            queued.import_info.as_mut().unwrap().rt_update = Some(true);
-        }
-        if input.refresh_token.is_none() {
-            queued.import_info.as_mut().unwrap().native_start_id = Some(nonce.clone());
-        }
-        queue.jobs.push(queued);
+        compact_items.push_back(crate::PendingImportItem {
+            line,
+            email: input.email.clone(),
+            rt_update: existing.is_some().then_some(true),
+            native_start_id: input.refresh_token.is_none().then(|| nonce.clone()),
+            started_at: started,
+        });
         pending.push(Pending {
             request_id,
             nonce,
@@ -696,7 +769,13 @@ async fn enqueue(
             existing,
         });
     }
+    queue.pending_imports.push(crate::PendingImportBatch {
+        prefix,
+        single,
+        items: compact_items,
+    });
     crate::host::save_with_limit(&call.host, &queue, version, 240 * 1024).await?;
+    manager.directory_cache.invalidate();
     prune(manager, &queue);
     manager.imports.extend(pending);
     Ok(json!({"jobs":queue.visible_jobs()}))
@@ -729,6 +808,15 @@ pub async fn advance(
         .imports
         .remove(index)
         .ok_or_else(|| fault("待导入任务状态冲突"))?;
+    if let Some(existing) = &pending.existing
+        && manager
+            .workers
+            .iter()
+            .any(|worker| worker.account_id == existing.account_id)
+    {
+        manager.imports.push_back(pending);
+        return Ok(false);
+    }
     job.status = "running".into();
     job.step = "preparing".into();
     job.message = if let Some(existing) = &pending.existing {
@@ -794,8 +882,7 @@ async fn execute(
             ImportReply::InvalidRt(reason) => {
                 // A definite rejection cannot have persisted tokens. Still read
                 // the entire directory again to protect concurrent imports.
-                if directory(host).await?.iter().any(|account| account["email"].as_str()
-                    .is_some_and(|email| email.eq_ignore_ascii_case(&input.email))) {
+                if !accounts_by_email(host, &input.email).await?.is_empty() {
                     return Err(fault("RT 失效后复查发现账号已存在，已停止三字段回退，请核对原记录"));
                 }
                 let (mut queue, version) = crate::host::load(host).await?;
@@ -895,18 +982,43 @@ async fn execute(
                 crate::host::save(host, &queue, version).await?;
             }
             "free" => {
-                // 复用普通手动原生 OAuth 执行器，保持同一账号和固定代理
-                let (mut queue, version) = crate::host::load(host).await?;
-                let j = queue
-                    .jobs
-                    .iter_mut()
-                    .find(|j| j.request_id == request_id)
-                    .ok_or_else(|| fault("导入任务缺失"))?;
-                j.expected_revision = a["_credentialRevision"].as_u64();
-                j.status = "queued".into();
-                j.step = "queued".into();
-                j.message = "提供的 RT 为 Free，已保存原账号，等待插件重新授权".into();
-                crate::host::save(host, &queue, version).await?;
+                if crate::import_profile::free_default_profile(&expected).is_some()
+                    || expected["groups"]
+                        .as_array()
+                        .is_some_and(|groups| !groups.is_empty())
+                {
+                    recovery::validate(
+                        &json!({"event":"same_workspace","workspaceId":a["accountId"],"originalWorkspaceId":a["accountId"],"tokens":recovery::tokens(&credential)}),
+                        &settings(&a),
+                    )
+                    .map_err(|_| fault("Free RT 已保存，但工作区声明未确认，账号保持暂停，请核对"))?;
+                    crate::native::restore(host, id, &expected, credential.credential_revision, true)
+                        .await?;
+                    let (mut queue, version) = crate::host::load(host).await?;
+                    queue
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.request_id == request_id)
+                        .ok_or_else(|| fault("导入任务缺失"))?
+                        .finish(
+                            "success",
+                            "提供的 Free 账号 RT 已验证并保存，默认分组已读回确认，已启用",
+                        );
+                    crate::host::save(host, &queue, version).await?;
+                } else {
+                    // 复用普通手动原生 OAuth 执行器，保持同一账号和固定代理
+                    let (mut queue, version) = crate::host::load(host).await?;
+                    let j = queue
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.request_id == request_id)
+                        .ok_or_else(|| fault("导入任务缺失"))?;
+                    j.expected_revision = a["_credentialRevision"].as_u64();
+                    j.status = "queued".into();
+                    j.step = "queued".into();
+                    j.message = "提供的 RT 为 Free，已保存原账号，等待插件重新授权".into();
+                    crate::host::save(host, &queue, version).await?;
+                }
             }
             _ => {
                 return Err(fault(
@@ -941,7 +1053,10 @@ async fn update_existing_rt(
     if before["_credentialRevision"].as_u64() != Some(target.revision) {
         return Err(fault("原账号凭据版本已变化，未更新 RT"));
     }
-    let rt = input.refresh_token.as_deref().ok_or_else(|| fault("重复导入缺少 RT"))?;
+    let rt = input
+        .refresh_token
+        .as_deref()
+        .ok_or_else(|| fault("重复导入缺少 RT"))?;
     crate::native::replace_rt(
         host,
         &before,
@@ -951,7 +1066,10 @@ async fn update_existing_rt(
     )
     .await?;
     let (mut queue, version) = crate::host::load(host).await?;
-    queue.jobs.iter_mut().find(|job| job.request_id == request_id)
+    queue
+        .jobs
+        .iter_mut()
+        .find(|job| job.request_id == request_id)
         .ok_or_else(|| fault("RT 更新任务缺失，请核对原账号"))?
         .finish("success", "原账号 RT 已验证并更新，保留原启停状态");
     crate::host::save(host, &queue, version).await
@@ -1011,10 +1129,18 @@ async fn start_native(
     crate::host::save(host, &queue, version).await?;
     let worker_input = json!({"notes":input.notes,"email":input.email,"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":"","userId":"","planType":"team","automatic":false,"newAccount":true,"allowFreeNew":true,"mailcomKey":manager.mailcom_key.clone()});
     let snapshot = json!({"newAccount":true,"flowId":flow,"proxy":proxy,"email":input.email,"settings":config,"protectedTransport":transport,"allowFreeNew":true,"importStartedAt":import_started_at});
-    manager.worker = Some(
+    manager.workers.push(
         manager
             .runtime
-            .start(worker_input, flow, snapshot, request_id.into())
+            .start(
+                worker_input,
+                flow,
+                snapshot,
+                request_id.into(),
+                String::new(),
+                true,
+                std::sync::Arc::clone(&manager.worker_notify),
+            )
             .await?,
     );
     Ok(())
@@ -1193,17 +1319,40 @@ mod tests {
     #[test]
     fn accepts_all_formats_preserving_optional_mailbox_password_but_never_rt() {
         for mailbox in [None, Some("mail-Päss!"), Some("ABCDEFGHIJKLMN23")] {
-            let notes = format!("fixture@example.com----fixture-password----{}JBSWY3DPEHPK3PXP", mailbox.map(|value| format!("{value}----")).unwrap_or_default());
-            for token in [None, Some("fixture-rt"), Some("v1.fixture-variable-length-refresh-token")] {
-                let line = format!("{notes}{}", token.map(|value| format!("----{value}")).unwrap_or_default());
+            let notes = format!(
+                "fixture@example.com----fixture-password----{}JBSWY3DPEHPK3PXP",
+                mailbox
+                    .map(|value| format!("{value}----"))
+                    .unwrap_or_default()
+            );
+            for token in [
+                None,
+                Some("fixture-rt"),
+                Some("v1.fixture-variable-length-refresh-token"),
+            ] {
+                let line = format!(
+                    "{notes}{}",
+                    token
+                        .map(|value| format!("----{value}"))
+                        .unwrap_or_default()
+                );
                 let parsed = parse(&line).unwrap();
                 assert_eq!(parsed.notes, notes);
                 assert_eq!(parsed.refresh_token.as_deref(), token);
-                assert!(crate::import_notes_valid("fixture@example.com", &parsed.notes));
-                assert!(crate::notes_valid(&json!({"email":"fixture@example.com","notes":parsed.notes})));
+                assert!(crate::import_notes_valid(
+                    "fixture@example.com",
+                    &parsed.notes
+                ));
+                assert!(crate::notes_valid(
+                    &json!({"email":"fixture@example.com","notes":parsed.notes})
+                ));
             }
         }
-        for invalid in ["fixture@example.com----pass----123456", "fixture@example.com----pass----mail-pass----123456", "fixture@example.com----pass----mail-pass----JBSWY3DPEHPK3PXP----bad rt"] {
+        for invalid in [
+            "fixture@example.com----pass----123456",
+            "fixture@example.com----pass----mail-pass----123456",
+            "fixture@example.com----pass----mail-pass----JBSWY3DPEHPK3PXP----bad rt",
+        ] {
             assert!(parse(invalid).is_err());
         }
     }
@@ -1227,30 +1376,55 @@ mod tests {
     }
     #[test]
     fn large_batches_preserve_all_rows_and_validate_the_tail() {
-        let text = (0..500)
+        let text = (0..1000)
             .map(|n| format!("row{n}@example.com----fixture-password----JBSWY3DPEHPK3PXP"))
             .collect::<Vec<_>>()
             .join("\n");
         let entries = parse_lines(&text).unwrap();
-        assert_eq!(entries.len(), 500);
-        assert_eq!(entries.last().unwrap().0, 500);
+        assert_eq!(entries.len(), 1000);
+        assert_eq!(entries.last().unwrap().0, 1000);
         assert!(
-            parse_lines(&format!("{text}\ninvalid"))
+            parse_lines(&format!("{text}\nrow1000@example.com----fixture-password----JBSWY3DPEHPK3PXP"))
                 .err()
                 .unwrap()
                 .message
-                .contains("第 501 行")
+                .contains("1000")
         );
+        let text500 = (0..500)
+            .map(|n| format!("row{n}@example.com----fixture-password----JBSWY3DPEHPK3PXP"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             parse_lines(&format!(
-                "{text}\nROW0@example.com----fixture-password----JBSWY3DPEHPK3PXP"
+                "{text500}\nROW0@example.com----fixture-password----JBSWY3DPEHPK3PXP"
             ))
             .err()
             .unwrap()
             .message
             .contains("重复")
         );
-        assert!(parse_lines(&" ".repeat(500 * 1024 + 1)).is_err());
+        assert!(parse_lines(&" ".repeat(MAX_IMPORT_TEXT_BYTES + 1)).is_err());
+
+        // Verify 1000-row compact PendingImportBatch fits comfortably inside 240 KiB SDK state budget
+        let mut queue = Queue::default();
+        let items = (1..=1000)
+            .map(|line| crate::PendingImportItem {
+                line,
+                email: format!("user{line:04}@example.com"),
+                rt_update: None,
+                native_start_id: Some(uuid::Uuid::new_v4().to_string()),
+                started_at: None,
+            })
+            .collect();
+        queue.pending_imports.push(crate::PendingImportBatch {
+            prefix: format!("{}:import", uuid::Uuid::new_v4()),
+            single: false,
+            items,
+        });
+        let encoded = crate::host::queue_value(&queue, 240 * 1024).expect("1000 pending imports fit in 240 KiB");
+        let bytes = serde_json::to_vec(&encoded).unwrap().len();
+        assert!(bytes < 240 * 1024, "encoded bytes={bytes}");
+        assert_eq!(queue.visible_jobs().len(), 1000);
     }
     #[test]
     fn rejects_partial_multiline_and_ambiguous_input_without_echoing_it() {

@@ -32,7 +32,9 @@ try {
   assert.throws(() => parseAccounts({ accounts: [{ ...grouped, groups: [{ id: 'g1' }] }] }))
   check('Account decoding preserves all group names and rejects malformed memberships')
   handler = () => json({ accounts: [] }, 200, ' Application/JSON ; charset=utf-8')
-  assert.deepEqual(await api.accounts(), { accounts: [] }); assert.deepEqual(calls.at(-1), { method: 'GET', path: 'api/accounts' }); check('Public bridge GET has no JSON declaration or body, MIME normalization matches workbench')
+  assert.deepEqual(await api.accounts(), { accounts: [], complete: true }); assert.deepEqual(calls.at(-1), { method: 'GET', path: 'api/accounts' }); check('Public bridge GET has no JSON declaration or body, MIME normalization matches workbench')
+  handler = () => json({ accounts: [], complete: false })
+  assert.deepEqual(await api.accountErrors(), { accounts: [], complete: false }); assert.deepEqual(calls.at(-1), { method: 'GET', path: 'api/accounts-errors' }); check('Error-first account read uses a registered read-only route without a query or body')
   handler = () => json({ jobs: [] })
   handler = () => json({ deletedAccountIds: ['fixture'], jobs: [] })
   assert.deepEqual(await api.deleteAccounts(['fixture']), { deletedAccountIds: ['fixture'], jobs: [] })
@@ -42,6 +44,22 @@ try {
     await assert.rejects(api.deleteAccounts(['fixture']), /删除结果格式无效/)
   }
   check('Native-account deletion uses a single scoped POST without confirmation fields and validates business results')
+  handler = () => json({ enabledAccountIds: ['fixture'], jobs: [] })
+  assert.deepEqual(await api.enableAccounts(['fixture']), { enabledAccountIds: ['fixture'], jobs: [] })
+  assert.deepEqual(calls.at(-1), { method: 'POST', path: 'api/enable', contentType: 'application/json', body: JSON.stringify({ accountIds: ['fixture'], confirmation: 'enable_verified_accounts' }) })
+  for (const enabledAccountIds of [[], ['fixture', 'fixture'], [null]]) {
+    handler = () => json({ enabledAccountIds, jobs: [] })
+    await assert.rejects(api.enableAccounts(['fixture']), /启用结果格式无效/)
+  }
+  check('Native-account enablement carries explicit confirmation and validates returned IDs')
+  handler = () => json({ concurrency: 8, jobs: [] })
+  assert.deepEqual(await api.setConcurrency(8), { concurrency: 8, jobs: [] })
+  assert.deepEqual(calls.at(-1), { method: 'POST', path: 'api/concurrency', contentType: 'application/json', body: JSON.stringify({ concurrency: 8 }) })
+  for (const invalidConcurrency of [0, 17, 1.5, '6']) {
+    handler = () => json({ concurrency: invalidConcurrency, jobs: [] })
+    await assert.rejects(api.jobs(), /并发设置格式无效/)
+  }
+  check('Concurrency configuration uses POST api/concurrency and validates integer bounds 1..16')
   handler = () => json({ jobs: [] })
   await api.forceSubmit('source-job', 'alternate-workspace', 'request-key')
   assert.deepEqual(JSON.parse(calls.at(-1).body), { sourceRequestId: 'source-job', workspaceId: 'alternate-workspace', requestId: 'request-key', confirmation: 'replace_workspace_and_disable' })

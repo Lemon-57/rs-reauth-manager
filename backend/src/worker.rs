@@ -27,6 +27,8 @@ pub struct Worker {
     pub flow: String,
     pub snapshot: Value,
     pub request_id: String,
+    pub account_id: String,
+    pub is_import: bool,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -193,6 +195,9 @@ impl Runtime {
         flow: String,
         snapshot: Value,
         request_id: String,
+        account_id: String,
+        is_import: bool,
+        notify: Arc<tokio::sync::Notify>,
     ) -> Result<Worker, PluginFault> {
         self.prepare().await?;
         let mut command = self.command()?;
@@ -216,6 +221,7 @@ impl Runtime {
             .map_err(|_| fault("协议进程不可用"))?;
         let output = Arc::new(Mutex::new(Output::default()));
         let target = Arc::clone(&output);
+        let wake = Arc::clone(&notify);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout.take(131072));
             let mut line = String::new();
@@ -256,6 +262,7 @@ impl Runtime {
                         | "error",
                     ) => {
                         data.result = Some(value);
+                        wake.notify_one();
                         break;
                     }
                     _ => break,
@@ -264,6 +271,7 @@ impl Runtime {
             if let Ok(mut data) = target.lock() {
                 data.drained = true;
             }
+            wake.notify_one();
         });
         Ok(Worker {
             child,
@@ -272,6 +280,8 @@ impl Runtime {
             flow,
             snapshot,
             request_id,
+            account_id,
+            is_import,
         })
     }
 }

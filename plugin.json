@@ -3,11 +3,11 @@
   "publisher": "personal",
   "name": "reauth-manager",
   "displayName": "账号重新授权",
-  "version": "0.1.115+host.3.55.2",
+  "version": "0.1.128+host.3.60.1",
   "description": "沿用账号备注及绑定代理重新授权并写回原账号",
   "license": "MIT",
   "engines": {
-    "codex-proxy-rs": ">=3.54.5, <3.56.0"
+    "codex-proxy-rs": ">=3.60.0, <3.61.0"
   },
   "main": "bin/reauth-manager",
   "runtime": "trustedProcess",
@@ -40,7 +40,7 @@
         "maxLength": 256,
         "pattern": "^[A-Za-z0-9_-]+$",
         "title": "Mailcom 邮箱验证码 API Key",
-        "description": "可选。原生 OAuth 要求邮箱验证码时，使用账号备注中的邮箱密码向 Mailcom 获取验证码；仅对四段式备注生效。"
+        "description": "可选。原生 OAuth 要求邮箱验证码时，四段式备注使用邮箱密码向 Mailcom 获取验证码；五段式 Outlook 备注自动使用微软 RT（Graph 优先，失败回退 Mailcom /api/msrt）获取验证码。"
       },
       "mailshopRtEmails": {
         "type": "array",
@@ -49,6 +49,14 @@
         "items": {"type": "string", "minLength": 9, "maxLength": 254},
         "title": "Mailshop RT 允许的邮箱",
         "description": "可选。不填写时使用常规 GMX 规则；空列表拒绝所有邮箱。"
+      },
+      "concurrency": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16,
+        "default": 6,
+        "title": "重新授权默认并发数",
+        "description": "可选（1-16，默认 6）。已有账号重新授权并发执行的进程数，各账号严格使用各自独立固定代理；新增账号导入始终保持串行。"
       }
     },
     "additionalProperties": false

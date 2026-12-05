@@ -208,8 +208,7 @@ fn validate_with_expiry(
                             .is_some_and(|old| crate::plans::same_family(p, old)))
                         || (!same
                             && (forced
-                                || (upgraded
-                                    && crate::plans::team(p))
+                                || (upgraded && crate::plans::team(p))
                                 || (recovered
                                     && if output["selectedPlan"] == "team" {
                                         crate::plans::team(p)
@@ -334,7 +333,10 @@ mod tests {
         let make = |plan: &str, user: &str, workspace: &str| {
             let value = json!({"email":"fixture@example.com","sub":"subject","exp":now()/1000+3600,
                 AUTH:{"user_id":user,"chatgpt_account_id":workspace,"chatgpt_plan_type":plan}});
-            format!("fixture.{}.signature", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap()))
+            format!(
+                "fixture.{}.signature",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap())
+            )
         };
         let token = make(sku, "user", "workspace");
         let tokens = json!({"id_token":token,"access_token":token,"refresh_token":"fixture-rt"});
@@ -350,7 +352,11 @@ mod tests {
                 .as_deref(),
             Some(sku)
         );
-        for (plan, user, workspace) in [("team", "user", "workspace"), (sku, "other", "workspace"), (sku, "user", "other")] {
+        for (plan, user, workspace) in [
+            ("team", "user", "workspace"),
+            (sku, "other", "workspace"),
+            (sku, "user", "other"),
+        ] {
             let mut wrong = output.clone();
             wrong["tokens"]["access_token"] = json!(make(plan, user, workspace));
             assert!(validate(&wrong, &original).is_err());
