@@ -9,6 +9,7 @@ export type AccountFilter = 'error' | 'normal' | 'quota_exhausted' | 'disabled' 
 export type AuthFilter = 'all' | 'queue' | 'auth_success' | 'auth_success_disabled' | 'email_verification' | 'account_banned' | 'other_unfinished' | 'batch_success' | 'batch_unfinished'
 
 const MAX_ENABLE_BATCH = 100
+const MAX_DELETE_BATCH = 100
 
 export function useReauthManager() {
   const importLineCount = computed(() => importText.value.split(/\r?\n/).filter(line => line.trim()).length)
@@ -44,6 +45,7 @@ export function useReauthManager() {
   }
   watch(showImport, open => { if (!open) { importText.value = ''; importError.value = '' } })
   const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), selected = ref<string[]>([])
+  const confirmedDeletedIds = new Set<string>()
   const accountReadState = ref<'loading' | 'partial' | 'unavailable' | 'ready'>('loading')
   const directoryComplete = ref(false), directoryCompleting = ref(false)
   const jobsLoaded = ref(false)
@@ -56,7 +58,7 @@ export function useReauthManager() {
   const hasDocument = typeof document !== 'undefined'
   const pageHidden = () => hasDocument && document.visibilityState === 'hidden'
   function applyAccounts(result: { accounts: Account[]; complete: boolean }) {
-    accounts.value = result.accounts
+    accounts.value = result.accounts.filter(account => !confirmedDeletedIds.has(account.id))
     accountReadState.value = result.complete ? 'ready' : 'partial'
     directoryComplete.value = result.complete
     lastAccountsRead = Date.now()
@@ -466,27 +468,44 @@ export function useReauthManager() {
     loading.value = false
   }
   async function deleteSelected() {
-    if (busy.value || !chosen.value.length) return
-    const ids = chosen.value.map(a => a.id)
+    if (destroyed || busy.value || !chosen.value.length) return
+    const ids = [...new Set(chosen.value.map(account => account.id))]
+    const batchCount = Math.ceil(ids.length / MAX_DELETE_BATCH)
+    let confirmedCount = 0
     busy.value = true; deleting.value = true; error.value = ''; notice.value = ''
     try {
-      const result = await api.deleteAccounts(ids)
-      if (result.deletedAccountIds.length !== ids.length || result.deletedAccountIds.some(id => !ids.includes(id)))
-        throw new Error('删除结果与所选账号不一致，请刷新核对')
-      accounts.value = accounts.value.filter(a => !ids.includes(a.id))
-      selected.value = selected.value.filter(id => !ids.includes(id))
-      batchJobs.value = batchJobs.value.filter(j => !ids.includes(j.accountId))
-      receiveState(result)
-      if (forceTarget.value && ids.includes(forceTarget.value.id)) showForce.value = false
-      notice.value = `已从 RS 网关删除 ${ids.length} 个账号`
+      while (confirmedCount < ids.length && !destroyed) {
+        const batch = ids.slice(confirmedCount, confirmedCount + MAX_DELETE_BATCH)
+        const batchIds = new Set(batch)
+        const result = await api.deleteAccounts(batch)
+        if (result.deletedAccountIds.length !== batch.length || result.deletedAccountIds.some(id => !batchIds.has(id)))
+          throw new Error('删除结果与本批账号不一致')
+        for (const id of batch) confirmedDeletedIds.add(id)
+        accounts.value = accounts.value.filter(account => !batchIds.has(account.id))
+        selected.value = selected.value.filter(id => !batchIds.has(id))
+        batchJobs.value = batchJobs.value.filter(job => !batchIds.has(job.accountId))
+        receiveState(result)
+        if (forceTarget.value && batchIds.has(forceTarget.value.id)) showForce.value = false
+        confirmedCount += batch.length
+      }
+      if (!destroyed) notice.value = `已从 RS 网关删除 ${confirmedCount} 个账号`
     } catch (e) {
-      error.value = `${(e as Error).message}，请核对当前列表，未自动重复删除`
+      const failedBatch = Math.floor(confirmedCount / MAX_DELETE_BATCH) + 1
+      error.value = `已确认删除 ${confirmedCount} 个账号，第 ${failedBatch}/${batchCount} 批失败：${(e as Error).message}，请核对当前列表，未自动重复删除或继续提交`
     } finally {
       try {
-        await readAccounts()
-        selected.value = selected.value.filter(id => accounts.value.some(a => a.id === id))
-        receiveState(await api.jobs())
-        batchJobs.value = batchJobs.value.filter(j => accounts.value.some(a => a.id === j.accountId))
+        if (!destroyed && fullAccountsRequest) {
+          try { await fullAccountsRequest } catch { /* The next read will refresh the directory. */ }
+        }
+        if (!destroyed) {
+          await readAccounts()
+          const currentIds = directoryComplete.value ? new Set(accounts.value.map(account => account.id)) : null
+          if (currentIds) selected.value = selected.value.filter(id => currentIds.has(id))
+          if (!destroyed) {
+            receiveState(await api.jobs())
+            if (currentIds) batchJobs.value = batchJobs.value.filter(job => currentIds.has(job.accountId))
+          }
+        }
       } catch {
         error.value ||= '删除请求已结束，但最新列表读取失败，请手动刷新核对'
       }
