@@ -139,7 +139,29 @@ try {
   await state.submit([accounts[3]]);await nextTick()
   assert.deepEqual(state.filtered.value.map(row => row.id), ['email', 'quota-with-history'])
   assert.equal(state.loginFailed(accounts[3]), false)
-  console.log('PASS split RS/plugin filters, persisted batch summary, trimmed outcome retention, queue filter, recovery cleanup, and confirmed enablement')
+  const importJob = (line, status, accountId = '', batch = 'import-current') => ({
+    ...result(accountId, status),
+    requestId: `${batch}:${line}`,
+    importInfo: { line, email: accountId ? `${accountId}@example.invalid` : `import-${line}@example.invalid` },
+  })
+  jobs = [
+    importJob(1, 'failed', '', 'import-older'),
+    importJob(1, 'success', 'recovered'),
+    importJob(2, 'failed'),
+    importJob(3, 'review'),
+    importJob(4, 'review', 'recovered'),
+    importJob(5, 'interrupted'),
+    importJob(6, 'cancelled'),
+    importJob(7, 'queued'),
+  ]
+  state.authSelection.value = 'other_unfinished'
+  await state.load()
+  const imports = state.importsByResult.value
+  assert.equal(imports.all.length, 7)
+  assert.deepEqual(imports.failed.map(job => job.importInfo.line), [2])
+  assert.deepEqual(imports.review.map(job => job.importInfo.line), [3, 4, 5])
+  assert.deepEqual(state.filtered.value.map(row => row.id), [])
+  console.log('PASS RS and authorization filters, persisted outcomes, confirmed enablement, and import results independent of existing accounts')
 } finally {
   app?.unmount();delete globalThis.window;await server.close()
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref, useId } from 'vue'
 import { Search, RefreshCw, KeyRound, Square, X, AlertTriangle, CircleCheck, Trash2, Upload, Power } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZCheckbox } from '@codex-proxy/ui/checkbox'
@@ -15,7 +16,15 @@ import { useReauthManager } from './useReauthManager'
 import type { Account } from './types'
 import { useAccountColumns } from './useAccountColumns'
 
-const { lastUpdated, refreshWarning, directoryPartialWarning, batchProgressText, importLineCount, recentImports, importView, importsActive, showImport, importText, importError, openImport, closeImport, submitImport, automationEnabled, automationBusy, automationLoaded, setAutomation, concurrencyBusy, concurrencyOptions, concurrencySelection, accounts, selected, loading, busy, deleting, enabling, showEnableConfirm, notice, error, search, plan, accountFilter, authFilter, accountStatusOptions, authStatusOptions, accountSelection, authSelection, authPlaceholder, page, pageSize, jobOf, resultOf, outcomeOf, ready, active, failed, rsErrorDisplay, activeDisplay, successDisplay, failedDisplay, readyToEnableDisplay, planOptions, supplier, supplierOptions, loginFailed, failureOf, failureLabel, filtered, visible, accountEmptyText, directoryCompleting, pageSelected, pageIndeterminate, allSelected, allIndeterminate, chosen, reauthChosen, enableChosen, enableTargets, selectOne, selectPage, selectAll, showResults, load, submit, cancel, deleteSelected, openEnableConfirm, closeEnableConfirm, confirmEnableSelected, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, canFreeFallback, submitFreeFallback } = useReauthManager()
+const { lastUpdated, refreshWarning, directoryPartialWarning, batchProgressText, importLineCount, importsByResult, importView, importsActive, showImport, importText, importError, openImport, closeImport, submitImport, automationEnabled, automationBusy, automationLoaded, setAutomation, concurrencyBusy, concurrencyOptions, concurrencySelection, accounts, selected, loading, busy, deleting, enabling, showEnableConfirm, notice, error, search, plan, accountFilter, authFilter, accountStatusOptions, authStatusOptions, accountSelection, authSelection, authPlaceholder, page, pageSize, jobOf, resultOf, outcomeOf, ready, active, failed, rsErrorDisplay, activeDisplay, successDisplay, failedDisplay, readyToEnableDisplay, planOptions, supplier, supplierOptions, loginFailed, failureOf, failureLabel, filtered, visible, accountEmptyText, directoryCompleting, pageSelected, pageIndeterminate, allSelected, allIndeterminate, chosen, reauthChosen, enableChosen, enableTargets, selectOne, selectPage, selectAll, showResults, load, submit, cancel, deleteSelected, openEnableConfirm, closeEnableConfirm, confirmEnableSelected, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, canFreeFallback, submitFreeFallback } = useReauthManager()
+const importFilters = [
+  { value: 'all', label: '全部' },
+  { value: 'failed', label: '失败' },
+  { value: 'review', label: '待核对' },
+] as const
+const importFilter = ref<(typeof importFilters)[number]['value']>()
+const importListId = useId()
+const shownImports = computed(() => importFilter.value ? importsByResult.value[importFilter.value] : [])
 const authorizationView = (row: Account) => {
   const failure = loginFailed(row)
     ? { label: failureLabel(row), message: failureOf(row)?.message || '历史登录失败记录未保存具体原因', failedAt: failureOf(row)?.failedAt ?? 0 }
@@ -64,10 +73,37 @@ const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetCo
     <div class="selection"><ZCheckbox class="account-checkbox" :model-value="allSelected" :indeterminate="allIndeterminate" :disabled="!filtered.length || busy" label="全选" title="选择当前筛选结果的全部账号（包含所有页）" @change="selectAll" /><span>已选 {{ chosen.length }} / {{ filtered.length }} 个账号</span><ZIconButton v-if="selected.length" size="small" title="清空选择" aria-label="清空选择" :disabled="busy" @click="selected = []"><X :size="14" /></ZIconButton></div>
     <div v-if="notice" class="message success" role="status"><CircleCheck :size="16" /><span>{{ notice }}</span><ZIconButton title="关闭提示" aria-label="关闭成功提示" @click="notice = ''"><X :size="14" /></ZIconButton></div>
     <div v-if="error" class="message danger" role="alert"><AlertTriangle :size="16" /><span>{{ error }}</span><ZIconButton title="关闭提示" aria-label="关闭提示" @click="error = ''"><X :size="14" /></ZIconButton></div>
-    <details v-if="recentImports.length" class="import-results" aria-label="导入记录">
-      <summary>导入记录 {{ recentImports.length }} 条 · {{ importsActive ? '后台按顺序处理' : '处理已结束' }} · 查看记录</summary>
-      <ol><li v-for="job in recentImports" :key="job.requestId" :class="importView(job).tone"><span>第 {{ job.importInfo?.line }} 行 · {{ job.importInfo?.email }}</span><span>{{ importView(job).label }}</span><ZIconButton v-if="isActive(job)" :aria-label="`取消第 ${job.importInfo?.line} 行后续处理`" title="停止该行后续处理，保留已入库账号" :disabled="busy" @click="cancel(job)"><Square :size="14" /></ZIconButton><small v-if="importView(job).issue" class="danger">{{ importView(job).issue }}</small><small>{{ importView(job).current }}</small><small v-if="importView(job).note" class="muted">{{ importView(job).note }}</small><details class="import-history muted"><summary>查看原始导入与后续授权记录</summary><p>原始导入：{{ importView(job).original }}</p><p v-if="importView(job).followup">后续授权：{{ importView(job).followup }}</p></details></li></ol>
-    </details>
+    <section v-if="importsByResult.all.length" class="import-results" aria-label="导入记录">
+      <div class="import-results-header">
+        <span>导入记录 · {{ importsActive ? '后台处理中' : '处理已结束' }}</span>
+        <div class="import-results-filters" role="group" aria-label="按导入结果筛选">
+          <ZButton v-for="filter in importFilters" :key="filter.value" size="small"
+            :type="importFilter === filter.value ? 'primary' : 'default'" variant="plain"
+            :aria-pressed="importFilter === filter.value" :aria-controls="importListId"
+            @click="importFilter = importFilter === filter.value ? undefined : filter.value">
+            {{ filter.label }} {{ importsByResult[filter.value].length }}
+          </ZButton>
+        </div>
+      </div>
+      <div v-show="importFilter" :id="importListId">
+        <ol v-if="shownImports.length" :key="importFilter" role="list">
+          <li v-for="job in shownImports" :key="job.requestId" :class="importView(job).tone">
+            <span>第 {{ job.importInfo?.line }} 行 · {{ job.importInfo?.email }}</span>
+            <span>{{ importView(job).label }}</span>
+            <ZIconButton v-if="isActive(job)" :aria-label="`取消第 ${job.importInfo?.line} 行后续处理`" title="停止该行后续处理，保留已入库账号" :disabled="busy" @click="cancel(job)"><Square :size="14" /></ZIconButton>
+            <small v-if="importView(job).issue" class="danger">{{ importView(job).issue }}</small>
+            <small>{{ importView(job).current }}</small>
+            <small v-if="importView(job).note" class="muted">{{ importView(job).note }}</small>
+            <details class="import-history muted">
+              <summary>查看原始导入与后续授权记录</summary>
+              <p>原始导入：{{ importView(job).original }}</p>
+              <p v-if="importView(job).followup">后续授权：{{ importView(job).followup }}</p>
+            </details>
+          </li>
+        </ol>
+        <p v-else-if="importFilter" class="import-results-empty muted">{{ importFilter === 'failed' ? '没有导入失败的记录' : '没有待核对的导入记录' }}</p>
+      </div>
+    </section>
     <p class="refresh-status muted" role="status"><span v-if="directoryPartialWarning">{{ directoryPartialWarning }}</span><span v-else-if="directoryCompleting">正在补全完整账号列表…</span><span v-else-if="refreshWarning">{{ refreshWarning }}</span><span v-else-if="lastUpdated">状态更新于 {{ displayTime(lastUpdated) }}</span></p>
     <div class="table-controls"><ZTableColumnSettings :options="columnOptions" @change="setColumnVisible" @reorder="setColumnOrder" @reset="resetColumns" /></div>
     <ZTable class="account-table" :columns="visibleColumns" :data="visible" :row-key="a => a.id" :loading="loading && !accounts.length" :empty-text="accountEmptyText">

@@ -16,8 +16,11 @@ export function importResult(job: Job, accounts: Account[], latest?: Job, readSt
   const update = job.importInfo?.rtUpdate === true
   const saved = !!account && (!update || job.status === 'success')
   const waiting = job.status === 'queued' && job.step === 'queued'
-  const label = update ? ({ queued: '等待更新 RT', running: '正在更新 RT', success: 'RT 已更新', cancelled: 'RT 更新已取消' } as Record<string, string>)[job.status] || 'RT 更新待核对'
-    : saved ? (waiting ? '已入库，等待授权' : isActive(job) ? '已入库，授权处理中' : '已入库')
+  const failed = job.status === 'failed'
+  const label = update ? ({ queued: '等待更新 RT', running: '正在更新 RT', success: 'RT 已更新', failed: 'RT 更新失败', cancelled: 'RT 更新已取消' } as Record<string, string>)[job.status] || 'RT 更新待核对'
+    : saved ? (waiting ? '已入库，等待授权' : isActive(job) ? '已入库，授权处理中' : failed ? '已入库，授权失败' : '已入库')
+    : failed ? (job.accountId ? '导入授权失败' : '导入失败')
+    : job.status === 'cancelled' ? '导入已取消'
     : existing ? '同邮箱账号已存在，原导入待核对'
     : waiting ? '已排队，等待导入'
     : readState === 'loading' ? '正在读取账号状态' : readState === 'partial' ? '正在补全账号状态' : readState === 'unavailable' ? '账号状态读取失败'

@@ -28,5 +28,10 @@ try {
   assert.equal(importResult(update, [account]).label, 'RT 更新待核对')
   assert.equal(importResult(update, [account]).saved, false)
   assert.equal(importResult({ ...update, status: 'success' }, [account]).label, 'RT 已更新')
-  console.log('PASS account loading, read failure, existing email without confirmed receipt, exact saved identity, ambiguity and missing account remain distinct')
+  assert.equal(importResult({ ...update, status: 'failed' }, [account]).label, 'RT 更新失败')
+  assert.equal(importResult({ ...job, status: 'failed' }, []).label, '导入失败')
+  assert.equal(importResult({ ...job, accountId: 'saved', status: 'failed' }, [], undefined, 'partial').label, '导入授权失败')
+  assert.equal(importResult({ ...job, accountId: 'saved', status: 'failed' }, [account]).label, '已入库，授权失败')
+  assert.equal(importResult({ ...job, status: 'cancelled' }, []).label, '导入已取消')
+  console.log('PASS account readback, saved identity, ambiguous outcomes, confirmed failures, and cancellations')
 } finally { await server.close() }
