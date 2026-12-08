@@ -158,8 +158,8 @@ try {
   await state.load()
   const imports = state.importsByResult.value
   assert.equal(imports.all.length, 7)
-  assert.deepEqual(imports.failed.map(job => job.importInfo.line), [2])
-  assert.deepEqual(imports.review.map(job => job.importInfo.line), [3, 4, 5])
+  assert.deepEqual(imports.success.map(job => job.importInfo.line), [1])
+  assert.deepEqual(imports.failed.map(job => job.importInfo.line), [2, 3, 4, 5])
   assert.deepEqual(state.filtered.value.map(row => row.id), [])
   console.log('PASS RS and authorization filters, persisted outcomes, confirmed enablement, and import results independent of existing accounts')
 } finally {

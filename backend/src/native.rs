@@ -334,7 +334,7 @@ pub async fn complete(
 ) -> Result<(String, bool), PluginFault> {
     if snapshot["newAccount"] == true {
         let batch_id = crate::onboarding::batch_id(&job.request_id)?;
-        return complete_new_account(host, snapshot, output, &batch_id).await;
+        return complete_new_account(host, job, snapshot, output, &batch_id).await;
     }
     let event = output["event"].as_str().unwrap_or_default();
     let forced = event == "forced_workspace";
@@ -650,6 +650,7 @@ fn new_account_workspace_matches(output: &Value, account: &Value) -> bool {
 
 async fn complete_new_account(
     host: &HostClient,
+    job: &Job,
     snapshot: &mut Value,
     output: &Value,
     batch_id: &str,
@@ -688,8 +689,10 @@ async fn complete_new_account(
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| fault("RS 新增 OAuth 未返回账号 ID"))?;
-    // Keep the authoritative receipt even when a later check requires review.
     snapshot["createdAccountId"] = json!(id);
+    if job.import_info.is_some() {
+        crate::onboarding::record_saved_account(host, &job.request_id, id).await?;
+    }
     let account = detail(host, id).await?;
     if account["provider"] != "openai"
         || account["authenticationKind"] != "oauth"
@@ -735,7 +738,6 @@ async fn complete_new_account(
     {
         return Err(fault("新增账号凭据版本、所选工作区或固定代理不一致"));
     }
-    snapshot["createdAccountId"] = json!(id);
     let verified_settings = crate::grouping::assign(
         host,
         id,

@@ -16,32 +16,30 @@ export function importResult(job: Job, accounts: Account[], latest?: Job, readSt
   const update = job.importInfo?.rtUpdate === true
   const saved = !!account && (!update || job.status === 'success')
   const waiting = job.status === 'queued' && job.step === 'queued'
-  const failed = job.status === 'failed'
-  const label = update ? ({ queued: '等待更新 RT', running: '正在更新 RT', success: 'RT 已更新', failed: 'RT 更新失败', cancelled: 'RT 更新已取消' } as Record<string, string>)[job.status] || 'RT 更新待核对'
-    : saved ? (waiting ? '已入库，等待授权' : isActive(job) ? '已入库，授权处理中' : failed ? '已入库，授权失败' : '已入库')
-    : failed ? (job.accountId ? '导入授权失败' : '导入失败')
-    : job.status === 'cancelled' ? '导入已取消'
-    : existing ? '同邮箱账号已存在，原导入待核对'
-    : waiting ? '已排队，等待导入'
-    : readState === 'loading' ? '正在读取账号状态' : readState === 'partial' ? '正在补全账号状态' : readState === 'unavailable' ? '账号状态读取失败'
-    : isActive(job) ? '导入处理中' : job.status === 'success' ? '历史导入已完成' : '导入结果待核对'
-  const tone = account ? account.status === 'error' ? 'danger' : account.enabled && account.status === 'normal' ? 'success' : ''
-    : isUnfinished(job) ? 'danger' : ''
-  const current = account ? `账号状态：${planLabel(account.planType || 'unknown')} · ${statusText(account)} · ${account.groups.map(g => g.name).join(' / ') || '未分组'}`
+  const operation = update ? 'RT 更新' : '导入'
+  const failed = isUnfinished(job)
+  const label = failed ? `${operation}${job.status === 'review' ? '核验' : ''}失败`
+    : job.status === 'success' ? `${operation}成功`
+    : job.status === 'cancelled' ? `${operation}已取消`
+    : update ? (waiting ? '等待更新 RT' : '正在更新 RT')
+    : saved ? (waiting ? '已入库，等待授权' : '已入库，授权处理中')
+    : waiting ? '已排队，等待导入' : '导入处理中'
+  const tone = failed ? 'danger' : job.status === 'success' ? 'success' : ''
+  const current = account ? `${saved && failed ? '账号已入库 · ' : ''}账号状态：${planLabel(account.planType || 'unknown')} · ${statusText(account)} · ${account.groups.map(g => g.name).join(' / ') || '未分组'}`
     : update ? (existing ? `原账号：${planLabel(existing.planType || 'unknown')} · ${statusText(existing)}` : '原账号状态尚未确认')
-    : existing ? `同邮箱账号：${planLabel(existing.planType || 'unknown')} · ${statusText(existing)}；原导入记录尚未确认关联，不要重复导入`
+    : existing ? `目录有同邮箱账号 · ${planLabel(existing.planType || 'unknown')} · ${statusText(existing)}，原任务尚未确认关联`
     : waiting ? '后台将按顺序处理，本行尚未开始'
     : readState === 'loading' ? '账号列表尚未读取完成，暂不能判断入库结果'
     : readState === 'partial' ? '账号列表正在补全，暂不能判断入库结果'
     : readState === 'unavailable' ? '账号列表读取失败，暂不能核对入库结果，请刷新核对'
-    : isActive(job) ? '后台正在处理，账号状态尚未读回' : '当前完整列表未找到对应账号，请核对原始结果，不要重复导入'
-  const original = `${displayTime(job.finishedAt || job.startedAt)}${job.implementationVersion ? ` · ${job.implementationVersion}` : ''} · ${progress(job)}：${resultMessage(job) || '未记录具体结果'}`
+    : isActive(job) ? '后台正在处理，账号状态尚未读回' : '当前完整列表未找到对应账号'
+  const original = `${displayTime(job.finishedAt || job.startedAt)}${job.implementationVersion ? ` · ${job.implementationVersion}` : ''} · ${isActive(job) ? progress(job) : label} · ${resultMessage(job) || '未记录具体结果'}`
   const followup = latest && latest.requestId !== job.requestId
     ? `${displayTime(latest.finishedAt || latest.startedAt)} · ${progress(latest)}：${resultMessage(latest) || '未记录具体结果'}` : ''
-  const note = isActive(job) ? '' : latest?.status === 'success' && latest.requestId !== job.requestId
-    ? '后续授权任务已完成，原始记录保留' : saved && isUnfinished(job) ? '原导入任务的后续核验未完成，原始记录保留' : ''
-  const issue = isUnfinished(job) ? resultMessage(job) : ''
-  return { saved, label, tone, current, original, followup, note, issue }
+  const note = !isActive(job) && latest?.status === 'success' && latest.requestId !== job.requestId ? '后续授权任务已完成，原始记录保留' : ''
+  const issue = failed ? resultMessage(job) || '历史记录未保存具体失败原因' : ''
+  const action = job.status === 'review' ? '请先查询原任务回执和账号记录' : ''
+  return { saved, label, tone, current, original, followup, note, issue, action }
 }
 
 export function visibleImportJobs(jobs: Job[]): Job[] {

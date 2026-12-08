@@ -42,6 +42,7 @@ function updateImportDetails(data) {
    return {accountId:a.id,configRevision:1}
 }
 const importFlows=new Map(), providedImports=[], startReceipts=new Map(), startRequests=[], importOperations=new Map()
+const delayedImportStates = []
 const providedBatchIds=new Map(), proProofBatchIds=new Map(), proBatchOrdinals=new Map(), importWeightProofs=new Map()
 let child,buffer,pending,ready,sequence=99,errors='',directoryGate=null,protectedGate=null
 const AUTH='https://api.openai.com/auth'
@@ -86,6 +87,8 @@ async function callback(meta,payload) {
  if(meta.method==='host.state.get')return result(meta.id,{record:records.get(data.key)||null})
  if(meta.method==='host.state.put') {
   const old=records.get(data.key);assert.equal(data.expected_version,old?.version??null)
+  const delayed = data.key === 'queue' && data.value.jobs.find(job => job.importInfo?.email === 'rt_budget_delay@example.com')
+  if (delayed?.step === 'waiting_import') delayedImportStates.push(delayed.status)
   const raw=JSON.stringify(data.value)
   assert.ok(Buffer.byteLength(raw)<=256*1024,'Every stored record must fit the real SDK state budget')
   for(const secret of ['fixture-password','fixture:pass','secret-code','access_token','"refresh_token"','id_token','fixture-cookie','fixture-admin-key','fixture-provided-rt','fixture-mailshop-rt','fixture-mailshop-key','fixture-current-session','fixture-echoed-secret','59859b73-b63b-45f4-86f9-e728a9512905'])assert.ok(!raw.includes(secret),'Private material must not enter job state')
@@ -111,7 +114,9 @@ async function callback(meta,payload) {
    const flowId='import_'+id+(retry?'_'+data.requestId:'')
    const previous=retry&&startRequests.findLast(start=>start.email===data.email)
    startRequests.push({...data})
-   if(startReceipts.has(data.requestId))reply=startReceipts.get(data.requestId)
+   if(id==='new_proxy_verification_failed') {
+    protectedStatus=503;diagnostic={code:'proxy_verification_failed',secret:'fixture-echoed-secret'};reply=null
+   } else if(startReceipts.has(data.requestId))reply=startReceipts.get(data.requestId)
    else {
     if(previous)assert.equal(data.previousFailedRequestId,previous.requestId)
     importFlows.set(flowId,id);starts.push({protected:true,email:data.email});reply={flowId,authorizationUrl:nativeAuthorization,outboundProxyUrl:'http://fixture:pass@127.0.0.1:21001',expiresAt:new Date(Date.now()+900000).toISOString()}
@@ -513,10 +518,12 @@ async function verifyRtDiagnostics() {
  const line=originals.map(account=>`${account.email}----fixture-password----GEZDGNBVGY3TQOJQ----fixture-provided-rt`).join('\n')
  const payload={requestId,line,groupIds:[]}
  assert.equal((await request('import-line',payload)).status,200)
- const jobs=()=>records.get('queue').value.jobs.filter(job=>job.requestId.startsWith(`${requestId}:import:`))
- for(let attempt=0;attempt<accountIds.length+3&&jobs().some(job=>['queued','running'].includes(job.status));attempt++)await tick()
- const readback=await request('jobs')
- const finished=readback.value.jobs.filter(job=>job.requestId.startsWith(`${requestId}:import:`))
+ const jobs=async()=> (await request('jobs')).value.jobs.filter(job=>job.requestId.startsWith(`${requestId}:import:`))
+ let finished=await jobs()
+ for(let attempt=0;attempt<accountIds.length+3&&finished.some(job=>['queued','running'].includes(job.status));attempt++) {
+  await tick()
+  finished=await jobs()
+ }
  assert.deepEqual(finished.map(job=>[job.accountId,job.status]),accountIds.map(id=>[id,'review']))
  const labels=[
   /RS HTTP 502 \/ 50201；上游 HTTP 401 \/ invalid_grant/,
@@ -642,12 +649,14 @@ try {
  {
   const id='rt_budget_delay',requestId=randomUUID()
   await request('import-line',{requestId,line:id+'@example.com----fixture-password----GEZDGNBVGY3TQOJQ----fixture-provided-rt',groupIds:[]})
-  for(let i=0;i<3;i++) {
-   await tick();const row=(await request('jobs')).value.jobs.find(j=>j.requestId===requestId+':import')
-   assert.equal(row.status,'queued');assert.equal(row.step,'waiting_import');assert.equal(providedImports.filter(value=>value===id).length,0)
+  let row
+  for (let i=0;i<10;i++) {
+   await tick();row=(await request('jobs')).value.jobs.find(j=>j.requestId===requestId+':import')
+   if (!['queued','running'].includes(row.status)) break
   }
-  assert.equal((await finish(id)).status,'success');assert.equal(providedImports.filter(value=>value===id).length,1)
-  check('A long protected import is polled as one idempotent operation across maintenance calls and completes without replay')
+  assert.deepEqual(delayedImportStates,['queued','queued','queued'])
+  assert.equal(importOperations.size,1);assert.equal(row.status,'success');assert.equal(providedImports.filter(value=>value===id).length,1)
+  check('Pending protected import replies are persisted and each poll uses one operation ID; the account is written once')
  }
  if(process.env.RS_REAUTH_TEST_CASE==='mailshop') {
    for(const [suffix,status,updates] of [['success','success',1],['paused','success',1],['profile','success',1],['free_upgrade','success',1],['free_upgrade_busy','success',1],['free_upgrade_team_busy','success',1],['busy_before_rt','review',0],['no_rt','review',0],['missing_saved_rt','review',1],['reject','review',1],['race','review',0],['limited','failed',0],['other_domain','failed',0],['unlisted','failed',0],['native_ok','success',0]]) {
@@ -809,7 +818,8 @@ try {
    protectedGate.release.resolve();protectedGate=null;await sleep(60)
    await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance')
    const done=(await request('jobs')).value.jobs.find(j=>j.requestId===requestId+':import')
-   assert.equal(done.status,'review','Cancelled parent calls must not leave a running job with no worker')
+   assert.equal(done.status,phase==='start'?'failed':'review','Cancelled parent calls settle according to whether account writes may have started')
+   if(phase==='start')assert.equal(done.step,'import_start_failed')
    assert.ok(done.finishedAt);assert.match(done.message,/未确认|中断/)
    assert.deepEqual([starts.length,completes.length,providedImports.length,refreshes.length],counts,'Uncertain native operations are never replayed')
    if(phase!=='start')assert.equal(accounts.find(a=>a.id===id).enabled,false)
@@ -836,14 +846,42 @@ try {
    send({type:'cancel',id:callId});assert.equal((await reconcile).cancelled,true)
    protectedGate.release.resolve();protectedGate=null;await sleep(60)
    await tick();let all=(await request('jobs')).value.jobs
-   assert.equal(all.find(j=>j.requestId===requestId+':import:1').status,'review')
+   assert.equal(all.find(j=>j.requestId===requestId+':import:1').status,'failed')
    assert.equal(all.find(j=>j.requestId===requestId+':import:2').status,'queued')
    for(let i=0;i<60;i++){await tick();await sleep(60);all=(await request('jobs')).value.jobs;if(all.find(j=>j.requestId===requestId+':import:2').status==='success')break}
    assert.equal(all.find(j=>j.requestId===requestId+':import:2').status,'success')
    assert.equal(starts.filter(s=>s.email===ids[0]+'@example.com').length,1)
    assert.equal(accounts.find(a=>a.id===ids[1]).enabled,true)
-   check('The next queued import survives cancellation and completes once while the uncertain row remains in review')
+   check('The next queued import completes once after a cancelled start is recorded as a pre-write failure')
   }
+ {
+   const requestId=randomUUID(),id='new_proxy_verification_failed'
+   const before=[starts.length,completes.length,providedImports.length]
+   assert.equal((await request('import-line',{requestId,line:`${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ`,groupIds:[]})).status,200)
+   await tick()
+   const done=(await request('jobs')).value.jobs.find(j=>j.requestId===requestId+':import')
+   assert.equal(done.status,'failed');assert.equal(done.step,'import_start_failed')
+   assert.match(done.message,/原生 OAuth 启动失败.*固定 IPv6 代理出口校验失败.*HTTP 503/)
+   assert.ok(!done.message.includes('fixture-echoed-secret'))
+   await tick();assert.deepEqual([starts.length,completes.length,providedImports.length],before)
+   check('A definitive start 503 preserves the safe proxy-verification cause without creating or replaying an account')
+ }
+ {
+   const requestId=randomUUID(),id='new_cancel_after_receipt'
+   assert.equal((await request('import-line',{requestId,line:`${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ`,groupIds:[]})).status,200)
+   await tick()
+   const {pendingCall:reconcile,callId}=await reachProtectedCall('/api/admin/accounts/update')
+   const persisted=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')
+   assert.equal(persisted.accountId,id);assert.equal(persisted.step,'saving')
+   send({type:'cancel',id:callId});assert.equal((await reconcile).cancelled,true)
+   const before=[starts.length,completes.length,providedImports.length,refreshes.length]
+   protectedGate.release.resolve();protectedGate=null;await tick()
+   const done=(await request('jobs')).value.jobs.find(j=>j.requestId===requestId+':import')
+   assert.equal(done.accountId,id);assert.equal(done.status,'review');assert.match(done.message,/收到账号写入回执/)
+   assert.deepEqual([starts.length,completes.length,providedImports.length,refreshes.length],before)
+   assert.equal(accounts.find(a=>a.id===id).enabled,false)
+   check('A received write receipt survives cancellation during later verification without claiming the paused account finished')
+ }
   await stop();console.log(`Verified ${passed} import cancellation scenarios`)
  } else if(process.env.RS_REAUTH_TEST_CASE==='team-consistency') {
   for(const id of ['up_projection_ok','up_projection_control','saved_team_ok','saved_team_projected','saved_team_expired','saved_team_wrong_user','saved_team_wrong_email','saved_team_wrong_subject','saved_team_wrong_workspace']) {

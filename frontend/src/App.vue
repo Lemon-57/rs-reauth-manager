@@ -19,8 +19,8 @@ import { useAccountColumns } from './useAccountColumns'
 const { lastUpdated, refreshWarning, directoryPartialWarning, batchProgressText, importLineCount, importsByResult, importView, importsActive, showImport, importText, importError, openImport, closeImport, submitImport, automationEnabled, automationBusy, automationLoaded, setAutomation, concurrencyBusy, concurrencyOptions, concurrencySelection, accounts, selected, loading, busy, deleting, enabling, showEnableConfirm, notice, error, search, plan, accountFilter, authFilter, accountStatusOptions, authStatusOptions, accountSelection, authSelection, authPlaceholder, page, pageSize, jobOf, resultOf, outcomeOf, ready, active, failed, rsErrorDisplay, activeDisplay, successDisplay, failedDisplay, readyToEnableDisplay, planOptions, supplier, supplierOptions, loginFailed, failureOf, failureLabel, filtered, visible, accountEmptyText, directoryCompleting, pageSelected, pageIndeterminate, allSelected, allIndeterminate, chosen, reauthChosen, enableChosen, enableTargets, selectOne, selectPage, selectAll, showResults, load, submit, cancel, deleteSelected, openEnableConfirm, closeEnableConfirm, confirmEnableSelected, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, canFreeFallback, submitFreeFallback } = useReauthManager()
 const importFilters = [
   { value: 'all', label: '全部' },
+  { value: 'success', label: '成功' },
   { value: 'failed', label: '失败' },
-  { value: 'review', label: '待核对' },
 ] as const
 const importFilter = ref<(typeof importFilters)[number]['value']>()
 const importListId = useId()
@@ -91,8 +91,9 @@ const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetCo
             <span>第 {{ job.importInfo?.line }} 行 · {{ job.importInfo?.email }}</span>
             <span>{{ importView(job).label }}</span>
             <ZIconButton v-if="isActive(job)" :aria-label="`取消第 ${job.importInfo?.line} 行后续处理`" title="停止该行后续处理，保留已入库账号" :disabled="busy" @click="cancel(job)"><Square :size="14" /></ZIconButton>
-            <small v-if="importView(job).issue" class="danger">{{ importView(job).issue }}</small>
+            <small v-if="importView(job).issue" class="danger"><strong>失败原因</strong> {{ importView(job).issue }}</small>
             <small>{{ importView(job).current }}</small>
+            <small v-if="importView(job).action" class="muted">{{ importView(job).action }}</small>
             <small v-if="importView(job).note" class="muted">{{ importView(job).note }}</small>
             <details class="import-history muted">
               <summary>查看原始导入与后续授权记录</summary>
@@ -101,7 +102,7 @@ const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetCo
             </details>
           </li>
         </ol>
-        <p v-else-if="importFilter" class="import-results-empty muted">{{ importFilter === 'failed' ? '没有导入失败的记录' : '没有待核对的导入记录' }}</p>
+        <p v-else-if="importFilter" class="import-results-empty muted">{{ importFilter === 'failed' ? '没有导入失败的记录' : '没有导入成功的记录' }}</p>
       </div>
     </section>
     <p class="refresh-status muted" role="status"><span v-if="directoryPartialWarning">{{ directoryPartialWarning }}</span><span v-else-if="directoryCompleting">正在补全完整账号列表…</span><span v-else-if="refreshWarning">{{ refreshWarning }}</span><span v-else-if="lastUpdated">状态更新于 {{ displayTime(lastUpdated) }}</span></p>

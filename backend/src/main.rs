@@ -1212,7 +1212,7 @@ impl Manager {
         host: &HostClient,
         mut current: worker::Worker,
     ) -> Result<(), PluginFault> {
-        let (mut queue, version) = host::load(host).await?;
+        let (mut queue, mut version) = host::load(host).await?;
         let output = current
             .output
             .lock()
@@ -1223,7 +1223,7 @@ impl Manager {
             .jobs
             .iter()
             .position(|j| j.request_id == current.request_id);
-        let Some(position) = position else {
+        let Some(mut position) = position else {
             return Ok(());
         };
         let job = &mut queue.jobs[position];
@@ -1309,8 +1309,28 @@ impl Manager {
                 )
             ) {
                 job.step = "saving".into();
+                let importing = job.import_info.is_some();
+                if importing {
+                    host::save(host, &queue, version).await?;
+                }
                 current.snapshot["flowId"] = json!(current.flow);
-                match native::complete(host, job, &mut current.snapshot, &output).await {
+                let result = native::complete(
+                    host,
+                    &queue.jobs[position],
+                    &mut current.snapshot,
+                    &output,
+                )
+                .await;
+                if importing {
+                    (queue, version) = host::load(host).await?;
+                    position = queue
+                        .jobs
+                        .iter()
+                        .position(|job| job.request_id == current.request_id)
+                        .ok_or_else(|| fault("导入任务记录未确认"))?;
+                }
+                let job = &mut queue.jobs[position];
+                match result {
                     Ok((message, free)) => {
                         if job.new_account {
                             job.account_id = current.snapshot["createdAccountId"]
@@ -1325,6 +1345,7 @@ impl Manager {
                     }
                     Err(error) => {
                         if job.new_account
+                            && job.account_id.is_empty()
                             && let Some(id) = current.snapshot["createdAccountId"].as_str()
                         {
                             job.account_id = id.to_owned();
@@ -1348,6 +1369,7 @@ impl Manager {
                     job.step = "login_rejected".into();
                 }
             }
+            let job = &mut queue.jobs[position];
             if job.status == "success" {
                 let id = job.account_id.clone();
                 let success_message = job.message.clone();
@@ -1448,12 +1470,14 @@ impl Manager {
         let mut changed = false;
         for job in &mut queue.jobs {
             if job.active() {
-                let message = if job.cleanup_started {
-                    "历史任务被中断，账号可能已暂停；请核对已保存 RT 与启停状态，不会自动重试"
-                } else {
-                    "插件进程已重启，原生授权或启停状态可能尚未确认，请先核对账号与提交回执后手动处理"
-                };
-                job.finish("interrupted", message);
+                if !onboarding::finish_interrupted_import(job, true) {
+                    let message = if job.cleanup_started {
+                        "历史任务被中断，账号可能已暂停；请核对已保存 RT 与启停状态，不会自动重试"
+                    } else {
+                        "插件进程已重启，原生授权或启停状态可能尚未确认，请先核对账号与提交回执后手动处理"
+                    };
+                    job.finish("interrupted", message);
+                }
                 changed = true;
             }
         }
@@ -1528,10 +1552,12 @@ impl Manager {
                     .iter()
                     .any(|worker| worker.request_id == job.request_id)
             {
-                job.finish(
-                    "review",
-                    "后台调用已中断，执行结果未确认；请核对账号、原生授权回执与固定代理，未自动重放",
-                );
+                if !onboarding::finish_interrupted_import(job, false) {
+                    job.finish(
+                        "review",
+                        "后台调用已中断，执行结果未确认；请核对账号、原生授权回执与固定代理，未自动重放",
+                    );
+                }
                 orphaned = true;
             }
         }

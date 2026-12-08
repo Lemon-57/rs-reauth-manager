@@ -235,7 +235,15 @@ async fn request_inner(
             serde_json::to_vec(&body).map_err(|_| fault("导入请求编码失败"))?,
         )
         .await
-        .map_err(|_| fault("受保护导入请求结果未确认，请读取账号和任务，勿重复提交"))?;
+        .map_err(|error| {
+            if error.code == gateway_plugin_sdk::ErrorCode::Timeout
+                && path == "/_management/onboarding/start"
+            {
+                fault("启动接口请求超时")
+            } else {
+                fault("受保护导入请求结果未确认，请读取账号和任务，勿重复提交")
+            }
+        })?;
     let status = reply.status;
     let raw = reply
         .body
@@ -306,11 +314,15 @@ fn import_error(status: u16, result: &Value) -> String {
         "account_conflict" => "目录存在冲突或重复账号，需要先核对原记录".into(),
         "account_busy" => "已有账号仍启用或存在在途请求，请先暂停并等待请求完成".into(),
         "proxy_unavailable" => "固定代理预留、归属或独立出口校验未通过".into(),
+        "proxy_allocation_failed" => "固定 IPv6 代理预留失败".into(),
+        "proxy_verification_failed" => "固定 IPv6 代理出口校验失败".into(),
+        "oauth_flow_registration_failed" => "原生授权流程登记失败".into(),
         "flow_conflict" => "已有授权流程尚未完成或结果未确认，请先核对该流程".into(),
         _ => match status {
             401 | 403 => "导入管理身份验证或访问保护未通过".into(),
             409 => "导入保护校验冲突，可能存在未完成流程或账号状态冲突".into(),
             429 => "导入服务当前限流".into(),
+            503 => "导入管理服务暂不可用，回执未记录具体原因".into(),
             _ => "导入服务未提供可安全展示的具体原因".into(),
         },
     };
@@ -431,6 +443,66 @@ pub fn prune(manager: &mut Manager, queue: &Queue) {
     });
 }
 
+fn has_native_start(job: &Job) -> bool {
+    job.import_info
+        .as_ref()
+        .is_some_and(|info| info.native_start_id.is_some())
+        && job.account_id.is_empty()
+}
+
+fn finish_start_failure(job: &mut Job, reason: &str) {
+    job.finish(
+        "failed",
+        &format!("原生 OAuth 启动失败，尚未提交账号写入 · {reason}"),
+    );
+    job.step = "import_start_failed".into();
+}
+
+pub(crate) fn finish_interrupted_import(job: &mut Job, restarted: bool) -> bool {
+    if job.import_info.is_none() || job.status != "running" {
+        return false;
+    }
+    let cause = if restarted { "插件进程重启" } else { "后台调用中断" };
+    if has_native_start(job)
+        && !job.new_account
+        && matches!(job.step.as_str(), "preparing" | "rt_fallback")
+    {
+        finish_start_failure(job, &format!("{cause}，未取得启动结果"));
+    } else {
+        let stage = match job.step.as_str() {
+            "saving" if !job.account_id.is_empty() => "已收到账号写入回执，保存后核验未完成",
+            "saving" => "原生授权写入回执未取得，账号可能已入库",
+            "verify_refresh" => "账号已入库，本次原生 RT 刷新或启停读回未确认",
+            _ => "未确认原生授权或凭据写入结果",
+        };
+        job.finish("review", &format!("{cause}，{stage}，未自动重放"));
+    }
+    true
+}
+
+pub(crate) async fn record_saved_account(
+    host: &HostClient,
+    request_id: &str,
+    id: &str,
+) -> Result<u64, PluginFault> {
+    let (mut queue, version) = crate::host::load(host).await?;
+    let job = queue
+        .jobs
+        .iter_mut()
+        .find(|job| {
+            job.request_id == request_id && job.status == "running" && job.import_info.is_some()
+        })
+        .ok_or_else(|| fault("导入任务缺失"))?;
+    if !job.account_id.is_empty() && job.account_id != id {
+        return Err(fault("导入账号写入回执与原任务不一致"));
+    }
+    job.account_id = id.into();
+    job.step = "saving".into();
+    let started_at = job.started_at;
+    crate::host::save(host, &queue, version).await?;
+    started_at.ok_or_else(|| fault("导入开始时间缺失，账号保持暂停"))
+}
+
 pub fn waits_for_authorization_batch(manager: &Manager, queue: &Queue, job: &Job) -> bool {
     manager
         .imports
@@ -459,10 +531,8 @@ fn recover_start_id(queue: &Queue, input: &Input) -> Option<String> {
             .as_ref()
             .is_some_and(|info| info.email.eq_ignore_ascii_case(&input.email))
     })?;
-    if !matches!(
-        previous.status.as_str(),
-        "review" | "interrupted" | "cancelled"
-    ) || previous.new_account
+    if !can_recover_native_start(previous)
+        || previous.new_account
         || !previous.account_id.is_empty()
     {
         return None;
@@ -474,6 +544,11 @@ fn recover_start_id(queue: &Queue, input: &Input) -> Option<String> {
         .as_ref()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .cloned()
+}
+
+fn can_recover_native_start(job: &Job) -> bool {
+    matches!(job.status.as_str(), "review" | "interrupted" | "cancelled")
+        || (job.status == "failed" && job.step == "import_start_failed")
 }
 
 fn failed_native_start_id(queue: &Queue, input: &Input) -> Option<String> {
@@ -496,7 +571,7 @@ fn failed_native_start_id(queue: &Queue, input: &Input) -> Option<String> {
         if job.new_account {
             return (job.status == "failed").then(|| start_id.clone());
         }
-        if !matches!(job.status.as_str(), "review" | "interrupted" | "cancelled") {
+        if !can_recover_native_start(job) {
             return None;
         }
     }
@@ -845,7 +920,11 @@ pub async fn advance(
             .iter_mut()
             .find(|j| j.request_id == pending.request_id)
         {
-            job.finish("review", &error.message);
+            if has_native_start(job) {
+                finish_start_failure(job, &error.message);
+            } else {
+                job.finish("review", &error.message);
+            }
         }
         crate::host::save(host, &queue, version).await?;
     }
@@ -912,19 +991,10 @@ async fn execute(
             .ok_or_else(|| fault("RT 导入账号回执未确认，请核对目录"))?;
         let id = ids[0]
             .as_str()
+        .filter(|id| !id.is_empty())
             .ok_or_else(|| fault("RT 导入账号 ID 无效"))?;
+        let import_started_at = record_saved_account(host, request_id, id).await?;
         let a = detail(host, id).await?;
-        let (mut queue, version) = crate::host::load(host).await?;
-        let job = queue
-            .jobs
-            .iter_mut()
-            .find(|j| j.request_id == request_id)
-            .ok_or_else(|| fault("导入任务缺失"))?;
-        job.account_id = id.into();
-        let import_started_at = job
-            .started_at
-            .ok_or_else(|| fault("导入开始时间缺失，账号保持暂停"))?;
-        crate::host::save(host, &queue, version).await?;
         if !a["email"]
             .as_str()
             .is_some_and(|v| v.eq_ignore_ascii_case(&input.email))

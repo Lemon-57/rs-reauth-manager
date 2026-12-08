@@ -234,8 +234,8 @@ export function useReauthManager() {
   const recentImports = computed(() => visibleImportJobs(jobs.value))
   const importsByResult = computed(() => ({
     all: recentImports.value,
-    failed: recentImports.value.filter(job => job.status === 'failed'),
-    review: recentImports.value.filter(job => isUnfinished(job) && job.status !== 'failed'),
+    success: recentImports.value.filter(job => job.status === 'success'),
+    failed: recentImports.value.filter(isUnfinished),
   }))
   const importViews = computed(() => new Map(recentImports.value.map(job => [job.requestId, importResult(job, accounts.value, latestByAccount.value.get(job.accountId), accountReadState.value)])))
   const importView = (job: Job) => importViews.value.get(job.requestId) || importResult(job, accounts.value, latestByAccount.value.get(job.accountId), accountReadState.value)
