@@ -3,11 +3,11 @@
   "publisher": "personal",
   "name": "reauth-manager",
   "displayName": "账号重新授权",
-  "version": "0.1.129+host.3.61.0",
+  "version": "0.1.130+host.3.63.0",
   "description": "沿用账号备注及绑定代理重新授权并写回原账号",
   "license": "MIT",
   "engines": {
-    "codex-proxy-rs": ">=3.61.0, <3.62.0"
+    "codex-proxy-rs": ">=3.61.0, <3.64.0"
   },
   "main": "bin/reauth-manager",
   "runtime": "trustedProcess",
@@ -46,7 +46,11 @@
         "type": "array",
         "maxItems": 256,
         "uniqueItems": true,
-        "items": {"type": "string", "minLength": 9, "maxLength": 254},
+        "items": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 254
+        },
         "title": "Mailshop RT 允许的邮箱",
         "description": "可选。不填写时使用常规 GMX 规则；空列表拒绝所有邮箱。"
       },
@@ -61,7 +65,10 @@
     },
     "additionalProperties": false
   },
-  "secretFields": ["mailshopRtApiKey", "mailcomKey"],
+  "secretFields": [
+    "mailshopRtApiKey",
+    "mailcomKey"
+  ],
   "resources": {
     "web/index.html": "text/html",
     "web/app.js": "text/javascript",
