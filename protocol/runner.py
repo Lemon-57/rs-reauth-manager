@@ -411,7 +411,7 @@ def _run_once(data, used_codes):
             if result.get('state') != state or not result.get('code'):
                 raise ValueError('state')
             fields['callbackUrl'] = urlunsplit((redirect.scheme, redirect.netloc, redirect.path, urlencode({'state': state, 'code': result['code']}), ''))
-        emit(event, **fields)
+        emit(event, deviceId=chat.device_id, **fields)
     try:
         emit("step", step="login")
         def authorize(url, expected):
@@ -553,6 +553,16 @@ def run_mailshop(data):
         emit('mailshop_rt', refreshToken=token)
 
 
+def run_sessions(data):
+    from sessions import SessionCleanupError, cleanup
+    try:
+        cleanup(data, emit)
+    except SessionCleanupError as error:
+        emit('error', code=error.reason)
+    except Exception:
+        emit('error', code='sessions_transport_unconfirmed')
+
+
 def main():
     logging.disable(logging.CRITICAL)
     parent = os.getppid()
@@ -571,6 +581,9 @@ def main():
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             if data.get('action') == 'mailshop_rt':
                 run_mailshop(data)
+                return
+            if data.get('action') in {'cleanup_sessions', 'verify_sessions'}:
+                run_sessions(data)
                 return
             if data.get('action') is not None:
                 raise ValueError('protocol')

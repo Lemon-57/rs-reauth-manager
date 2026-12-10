@@ -333,8 +333,7 @@ pub async fn complete(
     output: &Value,
 ) -> Result<(String, bool), PluginFault> {
     if snapshot["newAccount"] == true {
-        let batch_id = crate::onboarding::batch_id(&job.request_id)?;
-        return complete_new_account(host, job, snapshot, output, &batch_id).await;
+        return complete_new_account(host, job, snapshot, output).await;
     }
     let event = output["event"].as_str().unwrap_or_default();
     let forced = event == "forced_workspace";
@@ -653,7 +652,6 @@ async fn complete_new_account(
     job: &Job,
     snapshot: &mut Value,
     output: &Value,
-    batch_id: &str,
 ) -> Result<(String, bool), PluginFault> {
     if output["event"] != "complete" || output.get("tokens").is_some() {
         return Err(fault("新增账号必须取得 RS 原生授权回调，未提交完成接口"));
@@ -754,7 +752,6 @@ async fn complete_new_account(
         snapshot["importStartedAt"]
             .as_u64()
             .ok_or_else(|| fault("导入开始时间缺失，账号保持暂停"))?,
-        batch_id,
     )
     .await?;
     snapshot["postAuthorizationSettings"] = verified_settings;

@@ -8,8 +8,7 @@ const binary = process.argv[2] || fileURLToPath(new URL(`../backend/target/debug
 const releaseVersion = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8')).version
 const python = process.env.RS_REAUTH_TEST_PYTHON || process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
 const worker = fileURLToPath(new URL('./fake-worker.py', import.meta.url))
-const proImportConcurrency = 10
-const proliteImportConcurrency = 20
+const proImportConcurrency = 50
 const innerAuthorization = 'https://auth.openai.com/oauth/authorize?' + new URLSearchParams({ response_type: 'code', client_id: 'fixture', redirect_uri: 'http://127.0.0.1:1455/auth/callback', state: 'fixture', code_challenge: 'a'.repeat(43), code_challenge_method: 'S256' })
 const nativeAuthorization = 'https://chatgpt.com/codex/desktop-auth?' + new URLSearchParams({ authorize_url: innerAuthorization, codex_streamlined_login: 'true', no_universal_links: '1' })
 const make = id => ({id,provider:'openai',name:`team+${id}@example.com+workspace3`,email:`${id}@example.com`,authenticationKind:'oauth',userId:'original-user',enabled:id!=='disabled',planType:'team',status:'error',notes:`${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ`,outboundProxyEndpoint:'http://127.0.0.1:21001',accountId:'original-workspace',groups:[{id:'g1',name:'Team'}],weight:3,concurrencyLimit:null,modelAccess:{mode:'all'},hasRefreshToken:true,capacity:{usedSlots:0},errorReason:null})
@@ -43,7 +42,7 @@ function updateImportDetails(data) {
 }
 const importFlows=new Map(), providedImports=[], startReceipts=new Map(), startRequests=[], importOperations=new Map()
 const delayedImportStates = []
-const providedBatchIds=new Map(), proProofBatchIds=new Map(), proBatchOrdinals=new Map(), importWeightProofs=new Map()
+const proAccountOrdinals=new Map(), importWeightProofs=new Map()
 let child,buffer,pending,ready,sequence=99,errors='',directoryGate=null,protectedGate=null
 const AUTH='https://api.openai.com/auth'
 const jwt = p => 'fixture.'+Buffer.from(JSON.stringify(p)).toString('base64url')+'.signature'
@@ -100,13 +99,12 @@ async function callback(meta,payload) {
   let reply,protectedStatus=200,diagnostic
   if(url.pathname==='/_management/import-operation') {
    const id=data.request.data.email.split('@')[0],previous=importOperations.get(data.requestId)
+   assert.equal(data.request.batchId,undefined)
    if(id==='rt_budget_delay' && (!previous || previous.remaining>0)) {
     importOperations.set(data.requestId,{remaining:(previous?.remaining??3)-1})
     const stream=randomUUID();handles.set(stream,Buffer.from(JSON.stringify({code:200,data:{pending:true}})))
     return result(meta.id,{status:202,http_version:'HTTP/1.1',headers:[],stream,trailers:[]})
    }
-   assert.match(data.request.batchId,/^[0-9a-f-]{36}$/)
-   providedBatchIds.set(id,data.request.batchId)
    data=data.request;url.pathname='/api/admin/accounts/import'
   }
   if(url.pathname==='/_management/onboarding/start') {
@@ -147,20 +145,16 @@ async function callback(meta,payload) {
   } else if(url.pathname==='/_management/onboarding/ipv6-check') {
    const a=accounts.find(a=>a.id===data.accountId);assert.equal(a.enabled,false);assert.equal(data.credentialRevision,revisions.get(a.id))
    reply={accountId:a.id,credentialRevision:revisions.get(a.id),independentIPv6:!a.id.includes('shared')}
-   if(a.planType==='pro') {
-    assert.match(data.batchId,/^[0-9a-f-]{36}$/)
-    if(providedBatchIds.has(a.id))assert.equal(data.batchId,providedBatchIds.get(a.id))
-    proProofBatchIds.set(a.id,data.batchId)
-   } else assert.equal(data.batchId,undefined)
+    assert.equal(data.batchId,undefined)
    if(['pro','prolite'].includes(a.planType)) {
     let ordinal=a.id.includes('daily_weight')?2:1
-    if(a.planType==='pro'&&a.id.includes('_weight_batch_')) {
-     if(!proBatchOrdinals.has(data.batchId))proBatchOrdinals.set(data.batchId,proBatchOrdinals.size+1)
-     ordinal=proBatchOrdinals.get(data.batchId)
+     if(a.planType==='pro'&&a.id.includes('_account_weight_')) {
+      if(!proAccountOrdinals.has(a.id))proAccountOrdinals.set(a.id,proAccountOrdinals.size+1)
+      ordinal=proAccountOrdinals.get(a.id)
     }
     const start=a.planType==='prolite'?100:50
-    reply.importWeight={weight:start+1-ordinal,ordinal,timezone:'Asia/Shanghai',sequence:a.planType,start}
-    if(a.planType==='pro')reply.importWeight.batchId=a.id.endsWith('_mismatch')?randomUUID():data.batchId
+     const weight=a.id.endsWith('_weight_receipt_wrong')?start+1:start+1-ordinal
+     reply.importWeight={weight,ordinal,timezone:'Asia/Shanghai',sequence:a.planType,start}
     importWeightProofs.set(a.id,reply.importWeight)
    }
    if(a.id.includes('proof_unavailable'))protectedStatus=409
@@ -168,13 +162,15 @@ async function callback(meta,payload) {
    reply=updateImportDetails(data)
   } else if(url.pathname==='/api/admin/accounts/batch-update') {
    const a=accounts.find(a=>a.id===data.accountIds[0]);assert.equal(a.capacity.usedSlots,0)
-   if(data.concurrencyLimit!==undefined){assert.equal(a.enabled,false);assert.ok(['pro','prolite','self_serve_business_prolite'].includes(a.planType));assert.equal(data.concurrencyLimit,a.planType==='prolite'?proliteImportConcurrency:proImportConcurrency);assert.equal(data.weight,a.planType==='self_serve_business_prolite'?20:importWeightProofs.get(a.id).weight);assert.deepEqual(data.groupIds,['gpt-pro']);a.groups=[{id:'gpt-pro',name:'GPT Pro',enabled:true}];if(a.id.includes('group_readback_wrong'))a.groups=[];if(a.id.includes('group_disabled_readback'))a.groups[0].enabled=false;a.concurrencyLimit=data.concurrencyLimit;a.weight=data.weight;if(a.id.includes('readback_wrong'))a.weight=data.weight+1;if(a.id.includes('write_lost'))protectedStatus=503}
+    if(data.concurrencyLimit!==undefined){assert.equal(a.enabled,false);assert.ok(['pro','prolite','self_serve_business_prolite'].includes(a.planType));assert.equal(data.concurrencyLimit,a.planType==='self_serve_business_prolite'?10:proImportConcurrency);assert.equal(data.weight,a.planType==='self_serve_business_prolite'?20:importWeightProofs.get(a.id).weight);assert.deepEqual(data.groupIds,['gpt-pro']);a.groups=[{id:'gpt-pro',name:'GPT Pro',enabled:true}];if(a.id.includes('group_readback_wrong'))a.groups=[];if(a.id.includes('group_disabled_readback'))a.groups[0].enabled=false;a.concurrencyLimit=data.concurrencyLimit;a.weight=data.weight;if(a.id.includes('readback_wrong'))a.weight=data.weight+1;if(a.id.includes('write_lost'))protectedStatus=503}
    else {a.enabled=data.enabled;a.status=data.enabled?'normal':'disabled'}
    reply={}
   } else if(url.pathname==='/api/admin/accounts/oauth/complete') {
    const id=importFlows.get(data.flowId);assert.ok(id);const a=add(id)
    Object.assign(a,{enabled:false,status:'disabled',notes:data.settings.notes,groups:data.settings.groupIds.map(id=>({id,name:'Team',enabled:true})),concurrencyLimit:data.settings.concurrencyLimit,weight:1,modelAccess:data.settings.modelAccess})
    if(id==='new_import_free_ui'||id==='legacy_free_auto')a.planType='free'
+    if(id==='new_business_profile')a.planType='business'
+    if(id==='new_profile_plus')a.planType='plus'
    if(id.includes('prolite'))a.planType='prolite'
    if(id.includes('business_sku'))a.planType='self_serve_business_prolite'
    if(/^(rt|new|legacy)_profile_pro(?:_|$)/.test(id))a.planType='pro'
@@ -410,6 +406,16 @@ const tick = (budgetMs = 1000) => call('plugin.reconcile',{},Buffer.alloc(0),'ma
 const job = id => { const row = records.get('queue').value.jobs.filter(j => j.accountId === id).at(-1); return row && new Proxy(row, { get: (value, key) => value[key] ?? (['automatic','logoutOthers','cleanupStarted','freeFallback','newAccount'].includes(key) ? false : undefined) }) }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function finish(id, budgetMs) { for (let i = 0; i < 60; i++) { await tick(budgetMs); if (!['queued', 'running'].includes(job(id).status)) return job(id); await sleep(60) } throw new Error('Job did not finish: ' + JSON.stringify(job(id))) }
+async function finishImports(requestId, count) {
+ const prefix = `${requestId}:import`
+ for (let attempt = 0; attempt < 120; attempt++) {
+  const jobs = records.get('queue').value.jobs.filter(job => job.requestId === prefix || job.requestId.startsWith(`${prefix}:`))
+  if (jobs.length === count && jobs.every(job => !['queued', 'running'].includes(job.status))) return jobs
+  await tick()
+  await sleep(60)
+ }
+ assert.fail(`Import job count or completion did not match for ${requestId}`)
+}
 async function reachProtectedCall(path) {
  protectedGate={path,reached:Promise.withResolvers(),release:Promise.withResolvers()}
  for(let attempt=0;attempt<60;attempt++) {
@@ -986,19 +992,19 @@ try {
   if(fallback)accounts.splice(accounts.findIndex(a=>a.id===id),1)
   check('RT fallback '+reason+': exact one native login only for definite token rejection, no repeated RT exchange')
  }
- for(const id of ['new_business_sku_daily_weight','rt_business_sku_daily_weight','new_business_sku','rt_business_sku','rt_business_sku_group_missing','new_business_sku_group_disabled','rt_prolite_daily_weight','new_profile_pro_daily_weight','rt_prolite_profile','new_prolite_profile','rt_prolite_shared','rt_prolite_proof_unavailable','rt_prolite_write_lost','rt_profile_pro','new_profile_pro','rt_profile_pro_write_lost','new_profile_pro_write_lost','rt_profile_pro_readback_wrong','rt_profile_pro_group_readback_wrong','new_profile_pro_group_readback_wrong','rt_profile_pro_group_disabled_readback','rt_profile_pro_group_missing','new_profile_pro_group_disabled','rt_profile_pro_group_duplicate','rt_profile_plus']) {
+  for(const id of ['new_team_profile','rt_team_profile','new_business_profile','rt_business_profile','new_profile_plus','rt_profile_plus','new_business_sku_daily_weight','rt_business_sku_daily_weight','new_business_sku','rt_business_sku','rt_business_sku_group_missing','new_business_sku_group_disabled','rt_prolite_daily_weight','new_profile_pro_daily_weight','rt_prolite_profile','new_prolite_profile','rt_prolite_shared','rt_prolite_proof_unavailable','rt_prolite_write_lost','rt_profile_pro','new_profile_pro','rt_profile_pro_write_lost','new_profile_pro_write_lost','rt_profile_pro_weight_receipt_wrong','rt_profile_pro_readback_wrong','rt_profile_pro_group_readback_wrong','new_profile_pro_group_readback_wrong','rt_profile_pro_group_disabled_readback','rt_profile_pro_group_missing','new_profile_pro_group_disabled','rt_profile_pro_group_duplicate']) {
   const requestId=randomUUID(),hasRT=id.startsWith('rt_'),n=starts.length,c=completes.length
   groupMode=id.endsWith('group_missing')?'missing':id.endsWith('group_disabled')?'disabled':id.endsWith('group_duplicate')?'duplicate':'normal'
   const body={requestId,line:id+'@example.com----fixture-password----GEZDGNBVGY3TQOJQ'+(hasRT?'----fixture-provided-rt':''),groupIds:[],concurrencyLimit:7,weight:4}
   assert.equal((await request('import-line',body)).status,200)
-  let done=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')
-  for(let i=0;i<80&&['queued','running'].includes(done.status);i++){await tick();await sleep(60);done=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')}
-  const a=accounts.find(a=>a.id===id),failed=/shared|proof_unavailable|write_lost|readback_wrong|group_missing|group_disabled|group_duplicate/.test(id)
+   const [done]=await finishImports(requestId,1)
+   const a=accounts.find(a=>a.id===id),failed=/shared|proof_unavailable|write_lost|receipt_wrong|readback_wrong|group_missing|group_disabled|group_duplicate/.test(id)
   assert.equal(done.status,failed?'review':'success',done.message);assert.equal(a.enabled,!failed)
-  if(id.includes('prolite')&&!failed){assert.equal(a.concurrencyLimit,proliteImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?99:100);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
+   if(['team','business'].includes(a.planType)&&!failed)assert.deepEqual([a.concurrencyLimit,a.weight],[5,1])
+   if(id.includes('prolite')&&!failed){assert.equal(a.concurrencyLimit,proImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?99:100);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
   if(id.includes('profile_pro')&&!failed){assert.equal(a.concurrencyLimit,proImportConcurrency);assert.equal(a.weight,a.id.includes('daily_weight')?49:50);assert.deepEqual(a.groups,[{id:'gpt-pro',name:'GPT Pro',enabled:true}])}
   if(id.includes('business_sku')&&!failed){assert.equal(a.planType,'self_serve_business_prolite');assert.deepEqual([a.concurrencyLimit,a.weight],[10,20]);assert.deepEqual(a.groups.map(g=>g.id),['gpt-pro'])}
-  if(id==='rt_profile_plus'){assert.equal(a.concurrencyLimit,7);assert.equal(a.weight,4);assert.deepEqual(a.groups,[])}
+   if(id==='rt_profile_plus'||id==='new_profile_plus'){assert.deepEqual([a.concurrencyLimit,a.weight],[5,1]);assert.deepEqual(a.groups,[])}
   assert.equal(a.notes,body.line.split('----').slice(0,3).join('----'))
   if(!failed){assert.equal(a.name,a.email);assert.equal(Date.parse(a.manualExpiresAt)-Date.parse(a.manualStartsAt),30*86400000);assert.equal(Date.parse(a.manualStartsAt),done.startedAt)}
   assert.equal(starts.length,n+(hasRT?0:1));assert.equal(completes.length,c+(hasRT?0:1))
@@ -1007,29 +1013,26 @@ try {
   groupMode='normal'
   check(id+': verified plan-specific import concurrency and assigned weight and enabled GPT Pro group, preserving egress and failing closed without replay')
  }
- for(const [weight,ids] of [
-  [50,['new_profile_pro_weight_batch_first','rt_profile_prolite_weight_batch','rt_profile_pro_weight_batch_first','rt_business_sku_weight_batch','rt_profile_pro_weight_batch_mismatch']],
-  [49,['rt_profile_pro_weight_batch_second','new_profile_pro_weight_batch_second']],
+  for(const [weights,ids] of [
+   [[50,49],['new_profile_pro_account_weight_first','rt_profile_prolite_account_weight','rt_profile_pro_account_weight_second','rt_business_sku_account_weight']],
+   [[48,47],['rt_profile_pro_account_weight_third','new_profile_pro_account_weight_fourth']],
  ]) {
   const requestId=randomUUID()
   const line=ids.map(id=>`${id}@example.com----fixture-password----GEZDGNBVGY3TQOJQ${id.startsWith('rt_')?'----fixture-provided-rt':''}`).join('\n')
   assert.equal((await request('import-line',{requestId,line,groupIds:[]})).status,200)
-  const batch=()=>records.get('queue').value.jobs.filter(job=>job.requestId.startsWith(`${requestId}:import:`))
-  for(let attempt=0;attempt<100&&batch().some(job=>['queued','running'].includes(job.status));attempt++) {
-   await tick();await sleep(60)
-  }
-  assert.equal(batch().length,ids.length)
+   const jobs=await finishImports(requestId,ids.length)
+   const proWeights=[]
   for(const id of ids) {
-   const account=accounts.find(account=>account.id===id),done=batch().find(job=>job.accountId===id)
-   const mismatch=id.endsWith('_mismatch')
-   assert.equal(done.status,mismatch?'review':'success',done.message)
-   assert.equal(account.enabled,!mismatch)
-   if(account.planType==='pro')assert.equal(proProofBatchIds.get(id),requestId)
-   if(!mismatch)assert.equal(account.weight,account.planType==='prolite'?100:account.planType==='self_serve_business_prolite'?20:weight)
+    const account=accounts.find(account=>account.id===id),done=jobs.find(job=>job.accountId===id)
+    assert.equal(done.status,'success',done.message)
+    assert.equal(account.enabled,true)
+    if(account.planType==='pro')proWeights.push(account.weight)
+    else assert.equal(account.weight,account.planType==='prolite'?100:20)
    accounts.splice(accounts.indexOf(account),1)
   }
+   assert.deepEqual(proWeights.sort((left,right)=>right-left),weights)
  }
- check('Mixed OAuth and RT submissions share one Pro weight per request, keep other plans independent and pause on batch mismatch')
+  check('Mixed OAuth and RT submissions allocate a separate daily weight per Pro account, with independent weights for other plans')
   await verifyRtDiagnostics()
  {
   const eligible=[['replace_pro_four','normal'],['replace_pro_five','disabled'],['replace_pro_quota','quota_exhausted'],['replace_pro_quota_paused','quota_paused'],['replace_pro_rate','rate_limited'],['replace_pro_error_stays','error'],['replace_workspace_normal','normal'],['replace_workspace_disabled','disabled']]
@@ -1056,10 +1059,9 @@ try {
   assert.equal((await request('import-line',body)).status,200)
   revisions.set('replace_rt_stale',2)
   accounts.find(account=>account.id==='replace_rt_busy').capacity.usedSlots=1
-  const rows=()=>records.get('queue').value.jobs.filter(job=>job.requestId.startsWith(`${requestId}:import:`))
-  for(let attempt=0;attempt<50&&rows().some(job=>['queued','running'].includes(job.status));attempt++)await tick()
-  assert.deepEqual(rows().map(job=>[job.accountId,job.status]),ids.map((id,index)=>[id,index<eligible.length?'success':'review']))
-  assert.ok(rows().every(job=>job.importInfo.rtUpdate===true && !job.newAccount))
+   const rows=await finishImports(requestId,ids.length)
+   assert.deepEqual(rows.map(job=>[job.accountId,job.status]),ids.map((id,index)=>[id,index<eligible.length?'success':'review']))
+   assert.ok(rows.every(job=>job.importInfo.rtUpdate===true && !job.newAccount))
   assert.deepEqual(rtReplacements.slice(replacementsBefore),ids.slice(0,eligible.length+2))
   assert.deepEqual([starts.length,completes.length,providedImports.length,groupMoves.length],counts)
   for(const [index,id] of ids.entries()) {
@@ -1108,12 +1110,11 @@ try {
   const requestId=randomUUID(),n=starts.length,c=completes.length
   const body={requestId,line:id+'@example.com----fixture-password----GEZDGNBVGY3TQOJQ'+(hasRT?'----fixture-provided-rt':''),groupIds:[]}
   const response=await request('import-line',body);assert.equal(response.status,200,JSON.stringify(response.value))
-  let done=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')
-  for(let i=0;i<80&&['queued','running'].includes(done.status);i++){await tick();await sleep(60);done=records.get('queue').value.jobs.find(j=>j.requestId===requestId+':import')}
+   const [done]=await finishImports(requestId,1)
   assert.equal(done.status,'success',done.message);assert.equal(done.accountId,id)
    const account=accounts.find(a=>a.id===id)
    assert.equal(account.enabled,id!=='new_import_free_ui');if(id!=='new_import_free_ui')assert.deepEqual(account.groups.map(g=>g.id),['gpt-pro'])
-   if(account.planType==='team')assert.deepEqual([account.concurrencyLimit,account.weight],[5,1])
+    if(['team','business'].includes(account.planType))assert.deepEqual([account.concurrencyLimit,account.weight],[5,1])
   if(id.startsWith('rt_')){assert.equal(starts.length,n);assert.equal(completes.length,c);assert.equal(done.cleanupStarted??false,false)}
   else {assert.equal(starts.length,n+1);assert.equal(completes.length,c+1);assert.equal(done.cleanupStarted??false,false)}
   if(id==='up_import_ui'){assert.equal(accounts.find(a=>a.id===id).supplier,'AI_change_future');assert.equal(Date.parse(accounts.find(a=>a.id===id).manualStartsAt),done.startedAt);assert.equal(accounts.find(a=>a.id===id).planType,'team');assert.equal(accounts.filter(a=>a.email===id+'@example.com').length,1)}
@@ -1130,12 +1131,12 @@ try {
   const requestId=randomUUID(), beforeImports=providedImports.length
   const line=ids.map((id,i)=>id+'@example.com----fixture-password----GEZDGNBVGY3TQOJQ'+(i>=2?'----fixture-provided-rt':'')).join('\r\n')
   const response=await request('import-line',{requestId,line,groupIds:[]});assert.equal(response.status,200,JSON.stringify(response.value))
-  const batch=()=>records.get('queue').value.jobs.filter(j=>j.requestId.startsWith(requestId+':'))
-  assert.equal(batch().length,5);assert.ok(batch().every(j=>j.status==='queued'))
+   const queued=response.value.jobs.filter(j=>j.requestId.startsWith(`${requestId}:import:`))
+   assert.equal(queued.length,5);assert.ok(queued.every(j=>j.status==='queued'))
   assert.equal(providedImports.length,beforeImports,'Submitting a batch stores only intents, without executing RTs')
-  for(let i=0;i<160&&batch().some(j=>['queued','running'].includes(j.status));i++){await call('plugin.reconcile',{},Buffer.alloc(0),'maintenance');await sleep(40)}
-  assert.deepEqual(batch().map(j=>j.status),['success','failed','success','success','review'])
-  assert.deepEqual(batch().map(j=>j.importInfo.line),[1,2,3,4,5])
+   const batch=await finishImports(requestId,ids.length)
+   assert.deepEqual(batch.map(j=>j.status),['success','failed','success','success','review'])
+   assert.deepEqual(batch.map(j=>j.importInfo.line),[1,2,3,4,5])
   assert.equal(accounts.filter(a=>a.id==='up_multi_free').length,1);assert.equal(accounts.find(a=>a.id==='up_multi_free').planType,'team')
   assert.equal(accounts.find(a=>a.id==='rt_lost_batch').enabled,false)
   assert.equal(providedImports.length,beforeImports+3)

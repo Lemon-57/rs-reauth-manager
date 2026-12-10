@@ -20,7 +20,14 @@ if data.get('action')=='mailshop_rt':
     sys.exit(0)
 assert data['proxy'].rstrip('/')=='http://fixture:pass@127.0.0.1:21001'
 assert 'mailshopRtApiKey' not in data
-assert data.get('action') is None, 'Authorization must never launch a device-management worker'
+if data.get('action') in {'cleanup_sessions','verify_sessions'}:
+    assert data['deviceId']==DID and set(data['tokens'])=={'access_token','id_token'}
+    if data['action']=='cleanup_sessions':
+        emit({'event':'sessions_cleaned','workspaceId':data['accountId'],'originalWorkspaceId':data['accountId'],'otherSessionsRevoked':True,'revokedCount':1,'retainedSessionId':'fixture-current-session'})
+    else:
+        emit({'event':'sessions_verified','otherSessionsRevoked':True,'currentSessionRetained':True})
+    sys.exit(0)
+assert data.get('action') is None, 'Authorization must never launch an unknown worker'
 assert '----' in data['notes'] and data['email'] in data['notes']
 assert authorization(data['authorizationUrl'])[1]=='fixture'
 if 'mailbox' in name:
@@ -48,4 +55,5 @@ if name.startswith('up_') or name.startswith('auto_up_'):output.update(event='te
 if data.get('forceWorkspaceId'):output.update(event='forced_workspace',workspaceId=data['forceWorkspaceId'],originalWorkspaceId=data['accountId'],administratorConfirmed=True)
 if data.get('forceFree'):output.update(event='forced_free',workspaceId='personal-workspace',originalWorkspaceId=data['accountId'],administratorConfirmed=True)
 if name=='plugin_tokens_injected':output['tokens']={'refresh_token':'forbidden-local-rt'}
+output['deviceId']=DID
 emit(output)

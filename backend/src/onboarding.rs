@@ -353,15 +353,6 @@ struct ExistingRt {
     revision: u64,
 }
 
-pub fn batch_id(request_id: &str) -> Result<String, PluginFault> {
-    let submission_id = request_id
-        .split_once(":import")
-        .map_or(request_id, |(id, _)| id);
-    uuid::Uuid::parse_str(submission_id)
-        .map(|id| id.to_string())
-        .map_err(|_| fault("导入批次标识无效"))
-}
-
 pub fn parse_lines(text: &str) -> Result<Vec<(usize, Input)>, PluginFault> {
     if text.len() > MAX_IMPORT_TEXT_BYTES {
         return Err(fault("本批内容过长，请拆分提交"));
@@ -944,8 +935,18 @@ async fn execute(
     }
     let config = json!({"name":input.email,"enabled":false,"concurrencyLimit":data.batch.concurrency_limit,"weight":data.batch.weight,"groupIds":data.batch.group_ids,"notes":input.notes,"modelAccess":{"mode":"all","models":[]}});
     if let Some(rt) = &input.refresh_token {
-        let batch_id = batch_id(request_id)?;
-        let result = match request_inner(host, transport, "/_management/import-operation", json!({"requestId":data.nonce,"request":{"provider":"openai","batchId":batch_id,"data":{"email":input.email,"refreshToken":rt},"settings":config}}), true).await? {
+        // 权重按账号分配，请求标识只用于查询同一笔导入操作
+        let body = json!({
+            "requestId": data.nonce,
+            "request": {
+                "provider": "openai",
+                "data": {"email": input.email, "refreshToken": rt},
+                "settings": config,
+            },
+        });
+        let reply = request_inner(host, transport, "/_management/import-operation", body, true)
+            .await?;
+        let result = match reply {
             ImportReply::Success(result) => result,
             ImportReply::Pending => {
                 let (mut queue, version) = crate::host::load(host).await?;
@@ -1016,7 +1017,6 @@ async fn execute(
             &settings(&a),
             credential.credential_revision,
             import_started_at,
-            &batch_id,
         )
         .await?;
         match a["planType"]

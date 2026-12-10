@@ -245,6 +245,7 @@ impl Runtime {
                             Some("mailshop_rt") => "mailshop_rt",
                             Some("mfa") => "mfa",
                             Some("phone_resume") => "phone_resume",
+                            Some("other_sessions") => "other_sessions",
                             Some("verify_refresh") => "verify_refresh",
                             _ => "running",
                         }
@@ -259,6 +260,8 @@ impl Runtime {
                         | "workspace_recovered"
                         | "same_workspace"
                         | "mailshop_rt"
+                        | "sessions_cleaned"
+                        | "sessions_verified"
                         | "error",
                     ) => {
                         data.result = Some(value);

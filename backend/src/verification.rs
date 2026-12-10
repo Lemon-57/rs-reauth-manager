@@ -4,7 +4,11 @@ use crate::{
     host::{NATIVE_REFRESH_PATH, admin, fault, is_refresh_lease_busy},
     native, recovery, require_idle, settings,
 };
-use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use gateway_plugin_sdk::{
+    PluginFault,
+    call::host::AuthCredential,
+    client::HostClient,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -25,11 +29,16 @@ fn require_paused_revision(
     Ok(())
 }
 
-pub async fn finish(host: &HostClient, id: &str, snapshot: &Value) -> Result<(), PluginFault> {
-    let expected = &snapshot["postAuthorizationSettings"];
-    let revision = snapshot["authorizedCredentialRevision"]
-        .as_u64()
-        .ok_or_else(|| fault("原生保存的精确凭据版本缺失，账号保持暂停"))?;
+pub(crate) struct Refreshed {
+    pub credential: AuthCredential,
+}
+
+pub(crate) async fn refresh(
+    host: &HostClient,
+    id: &str,
+    expected: &Value,
+    revision: u64,
+) -> Result<Refreshed, PluginFault> {
     let current = detail(host, id).await?;
     require_paused_revision(&current, expected, revision)?;
     let before = recovery::credential(host, id).await?;
@@ -78,15 +87,24 @@ pub async fn finish(host: &HostClient, id: &str, snapshot: &Value) -> Result<(),
         return Err(fault("原生 RT 刷新保存或精确版本未确认，账号保持暂停"));
     }
     let check = json!({"event":"same_workspace","workspaceId":after["accountId"],"originalWorkspaceId":after["accountId"],"tokens":recovery::tokens(&saved)});
-    let (renewed, _) = recovery::validate(&check, expected)?;
-    if renewed["sub"] != identity["sub"] {
+    let renewed = recovery::validate(&check, expected)?;
+    if renewed.0["sub"] != identity["sub"] {
         return Err(fault("原生 RT 刷新后的主体变化，账号保持暂停"));
     }
+    Ok(Refreshed { credential: saved })
+}
+
+pub async fn finish(host: &HostClient, id: &str, snapshot: &Value) -> Result<(), PluginFault> {
+    let expected = &snapshot["postAuthorizationSettings"];
+    let revision = snapshot["authorizedCredentialRevision"]
+        .as_u64()
+        .ok_or_else(|| fault("原生保存的精确凭据版本缺失，账号保持暂停"))?;
+    let refreshed = refresh(host, id, expected, revision).await?;
     native::restore(
         host,
         id,
         expected,
-        saved.credential_revision,
+        refreshed.credential.credential_revision,
         snapshot["resumeEnabled"] == true,
     )
     .await

@@ -408,7 +408,7 @@ pub async fn scan(
             free_fallback: false,
             automatic: true,
             expected_revision: a["_credentialRevision"].as_u64(),
-            logout_others: false,
+            logout_others: true,
             cleanup_started: false,
             new_account: false,
             import_info: None,

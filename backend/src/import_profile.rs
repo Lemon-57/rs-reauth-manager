@@ -37,7 +37,6 @@ pub async fn apply(
     expected: &Value,
     revision: u64,
     started_at: u64,
-    batch_id: &str,
 ) -> Result<Value, PluginFault> {
     let before = detail(host, id).await?;
     require_idle(&before)?;
@@ -57,18 +56,11 @@ pub async fn apply(
             expected,
         )?;
     }
-    let mut request = json!({"accountId":id,"credentialRevision":revision});
-    if expected["planType"]
-        .as_str()
-        .is_some_and(|plan| plan.trim().eq_ignore_ascii_case("pro"))
-    {
-        request["batchId"] = json!(batch_id);
-    }
     let proof = onboarding::request(
         host,
         transport,
         "/_management/onboarding/ipv6-check",
-        request,
+        json!({"accountId":id,"credentialRevision":revision}),
     )
     .await
     .map_err(|_| fault("导入账号独立固定 IPv6 未验证，请核对本次预留；不使用共享出口"))?;
@@ -79,7 +71,7 @@ pub async fn apply(
         return Err(fault("导入账号独立 IPv6 回执不一致，请核对本次预留"));
     }
     let schedule = supported(expected)
-        .then(|| scheduling(expected, &proof, batch_id))
+        .then(|| scheduling(expected, &proof))
         .transpose()?;
     let expected = &apply_details(host, transport, id, expected, revision, started_at).await?;
     let Some((concurrency, weight)) = schedule else {
@@ -195,15 +187,16 @@ pub(crate) async fn apply_details(
     wanted["name"] = expected["email"].clone();
     wanted["manualStartsAt"] = json!(start);
     wanted["manualExpiresAt"] = json!(end);
-    let business = expected["planType"].as_str().is_some_and(|p| {
-        p.trim()
-            .eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE)
-    });
-    if business {
+    let plan = expected["planType"].as_str().unwrap_or_default().trim();
+    if let Some((concurrency, weight)) = crate::plans::import_schedule(plan) {
+        wanted["concurrencyLimit"] = json!(concurrency);
+        wanted["weight"] = json!(weight);
+    }
+    if plan.eq_ignore_ascii_case(crate::plans::BUSINESS_PROLITE) {
         wanted["supplier"] = json!("shannian");
         wanted["concurrencyLimit"] = json!(10);
         wanted["weight"] = json!(20);
-    } else if crate::plans::team(expected["planType"].as_str().unwrap_or_default())
+    } else if crate::plans::team(plan)
         && expected["supplier"]
             .as_str()
             .is_none_or(|v| v.trim().is_empty())
@@ -250,7 +243,7 @@ pub(crate) async fn apply_details(
     Ok(wanted)
 }
 
-fn scheduling(expected: &Value, proof: &Value, batch_id: &str) -> Result<(u64, u64), PluginFault> {
+fn scheduling(expected: &Value, proof: &Value) -> Result<(u64, u64), PluginFault> {
     if !supported(expected) {
         return Err(fault("导入套餐不适用共享权重策略"));
     }
@@ -264,9 +257,6 @@ fn scheduling(expected: &Value, proof: &Value, batch_id: &str) -> Result<(u64, u
     let prolite = expected["planType"]
         .as_str()
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("prolite"));
-    if !prolite && receipt["batchId"] != batch_id {
-        return Err(fault("Pro 导入批次权重回执不一致，账号保持暂停"));
-    }
     let (sequence, start) = if prolite {
         ("prolite", 100u64)
     } else {
@@ -288,8 +278,7 @@ fn scheduling(expected: &Value, proof: &Value, batch_id: &str) -> Result<(u64, u
                 && ordinal.is_some_and(|n| *w == (start + 1).saturating_sub(n).max(1))
         })
         .ok_or_else(|| fault("每日共享权重回执无效，账号保持暂停"))?;
-    let concurrency = if prolite { 20 } else { 10 };
-    Ok((concurrency, weight))
+    Ok((50, weight))
 }
 
 #[cfg(test)]
@@ -312,51 +301,38 @@ mod tests {
 
     #[test]
     fn split_import_plans_require_matching_weight_receipts() {
-        let batch_id = "12345678-1234-4234-9234-123456789012";
-        for (plan, sequence, start, expected_concurrency) in [
-            ("pro", "pro", 50u64, 10u64),
-            ("prolite", "prolite", 100, 20),
-        ] {
+        for (plan, start) in [("pro", 50u64), ("prolite", 100)] {
             let expected = json!({"planType":plan});
             for ordinal in [1u64, 2, 50, 100, 105] {
                 let weight = (start + 1).saturating_sub(ordinal).max(1);
-                let mut receipt = json!({"weight":weight,"ordinal":ordinal,"timezone":"Asia/Shanghai","sequence":sequence,"start":start});
-                if plan == "pro" {
-                    receipt["batchId"] = json!(batch_id);
-                }
+                let receipt = json!({"weight":weight,"ordinal":ordinal,"timezone":"Asia/Shanghai","sequence":plan,"start":start});
                 assert_eq!(
-                    scheduling(&expected, &json!({"importWeight":receipt}), batch_id).unwrap(),
-                    (expected_concurrency, weight)
+                    scheduling(&expected, &json!({"importWeight":receipt})).unwrap(),
+                    (50, weight)
                 );
             }
             let legacy = json!({"weight":99,"ordinal":2,"timezone":"Asia/Shanghai","sequence":"legacy","start":100});
             assert_eq!(
-                scheduling(&expected, &json!({"importWeight":legacy}), batch_id).ok(),
-                (plan == "prolite").then_some((20, 99))
+                scheduling(&expected, &json!({"importWeight":legacy})).ok(),
+                (plan == "prolite").then_some((50, 99))
             );
-            for mut receipt in [
+            for receipt in [
                 json!({}),
-                json!({"weight":start,"ordinal":2,"timezone":"Asia/Shanghai","sequence":sequence,"start":start}),
-                json!({"weight":start,"ordinal":1,"timezone":"UTC","sequence":sequence,"start":start}),
-                json!({"weight":start,"ordinal":0,"timezone":"Asia/Shanghai","sequence":sequence,"start":start}),
+                json!({"weight":start,"ordinal":2,"timezone":"Asia/Shanghai","sequence":plan,"start":start}),
+                json!({"weight":start,"ordinal":1,"timezone":"UTC","sequence":plan,"start":start}),
+                json!({"weight":start,"ordinal":0,"timezone":"Asia/Shanghai","sequence":plan,"start":start}),
                 json!({"weight":start,"ordinal":1,"timezone":"Asia/Shanghai","sequence":"other","start":start}),
             ] {
-                if plan == "pro" {
-                    receipt["batchId"] = json!(batch_id);
-                }
-                assert!(scheduling(&expected, &json!({"importWeight":receipt}), batch_id).is_err());
+                assert!(scheduling(&expected, &json!({"importWeight":receipt})).is_err());
             }
         }
     }
 
     #[test]
-    fn pro_import_rejects_missing_or_mismatched_batch() {
+    fn pro_import_reuses_valid_weight_from_an_existing_batch_receipt() {
         let expected = json!({"planType":"pro"});
-        let batch_id = "12345678-1234-4234-9234-123456789012";
-        let mut proof = json!({"importWeight":{"weight":50,"ordinal":1,"timezone":"Asia/Shanghai","sequence":"pro","start":50}});
-        assert!(scheduling(&expected, &proof, batch_id).is_err());
-        proof["importWeight"]["batchId"] = json!("12345678-1234-4234-9234-123456789013");
-        assert!(scheduling(&expected, &proof, batch_id).is_err());
+        let proof = json!({"importWeight":{"weight":49,"ordinal":2,"timezone":"Asia/Shanghai","sequence":"pro","start":50,"batchId":"12345678-1234-4234-9234-123456789012"}});
+        assert_eq!(scheduling(&expected, &proof).unwrap(), (50, 49));
     }
 
     #[test]
@@ -364,8 +340,7 @@ mod tests {
         assert_eq!(
             scheduling(
                 &json!({"planType":"self_serve_business_prolite"}),
-                &json!({}),
-                ""
+                &json!({})
             )
             .unwrap(),
             (10, 20)

@@ -13,6 +13,7 @@ mod native;
 mod onboarding;
 mod plans;
 mod recovery;
+mod sessions;
 mod summary;
 mod verification;
 mod worker;
@@ -257,7 +258,7 @@ impl Job {
             free_fallback: false,
             automatic: false,
             expected_revision: None,
-            logout_others: false,
+            logout_others: true,
             cleanup_started: false,
             new_account: false,
             import_info: None,
@@ -1281,6 +1282,97 @@ impl Manager {
                 let _ = summary::sync_from_queue(host, &queue, None, None).await;
                 return Ok(());
             }
+            if current.snapshot["phase"] == "cleanup" {
+                job.step = "verify_refresh".into();
+                let id = job.account_id.clone();
+                let request_id = current.request_id.clone();
+                let flow = current.flow.clone();
+                let started = current.started;
+                let snapshot = current.snapshot.clone();
+                host::save(host, &queue, version).await?;
+                let launched = match sessions::verify(host, &id, &snapshot, &output).await {
+                    Ok((input, next)) => {
+                        self.runtime
+                            .start(
+                                input,
+                                flow,
+                                next,
+                                request_id.clone(),
+                                id.clone(),
+                                false,
+                                Arc::clone(&self.worker_notify),
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match launched {
+                    Ok(mut worker) => {
+                        worker.started = started;
+                        self.workers.push(worker);
+                    }
+                    Err(error) => {
+                        let (mut latest, version) = host::load(host).await?;
+                        if let Some(job) = latest
+                            .jobs
+                            .iter_mut()
+                            .find(|job| job.request_id == request_id)
+                        {
+                            job.finish(
+                                "review",
+                                &format!(
+                                    "{}；请核对设备、原生 RT 与账号启停，不会自动重放",
+                                    error.message
+                                ),
+                            );
+                        }
+                        host::save(host, &latest, version).await?;
+                        let _ = summary::sync_from_queue(host, &latest, None, None).await;
+                    }
+                }
+                return Ok(());
+            }
+            if current.snapshot["phase"] == "verify" {
+                let id = job.account_id.clone();
+                let request_id = current.request_id.clone();
+                let snapshot = current.snapshot.clone();
+                job.step = "verify_refresh".into();
+                host::save(host, &queue, version).await?;
+                let verified = sessions::finish(host, &id, &snapshot, &output).await;
+                let (mut latest, version) = host::load(host).await?;
+                match verified {
+                    Ok(()) => {
+                        let message = format!(
+                            "{}；已登出其他设备，本次原生 RT 刷新及写回已确认",
+                            snapshot["successMessage"].as_str().unwrap_or("新授权已写回")
+                        );
+                        if let Some(job) =
+                            latest.jobs.iter_mut().find(|job| job.request_id == request_id)
+                        {
+                            job.finish("success", &message);
+                            if snapshot["successStep"] == "free" {
+                                job.step = "free".into();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(job) =
+                            latest.jobs.iter_mut().find(|job| job.request_id == request_id)
+                        {
+                            job.finish(
+                                "review",
+                                &format!(
+                                    "{}；请核对账号启停、设备退出与 RT 状态，不会自动重试",
+                                    error.message
+                                ),
+                            );
+                        }
+                    }
+                }
+                host::save(host, &latest, version).await?;
+                let _ = summary::sync_from_queue(host, &latest, None, None).await;
+                return Ok(());
+            }
             let login_rejected = mailshop_login_failure(&output);
             if current.snapshot["mailshopEligible"] == true
                 && login_rejected
@@ -1372,11 +1464,64 @@ impl Manager {
             let job = &mut queue.jobs[position];
             if job.status == "success" {
                 let id = job.account_id.clone();
+                let request_id = current.request_id.clone();
                 let success_message = job.message.clone();
                 let success_step = job.step.clone();
+                let logout = job.logout_others && !job.new_account;
                 job.status = "running".into();
-                job.step = "verify_refresh".into();
                 job.finished_at = None;
+                if logout {
+                    job.step = "other_sessions".into();
+                    job.cleanup_started = true;
+                    host::save(host, &queue, version).await?;
+                    let snapshot = current.snapshot.clone();
+                    let prepared =
+                        sessions::prepare(host, &id, &output["deviceId"], &snapshot).await;
+                    let launched = match prepared {
+                        Ok((input, mut next)) => {
+                            next["successMessage"] = json!(success_message);
+                            next["successStep"] = json!(success_step);
+                            self.runtime
+                                .start(
+                                    input,
+                                    current.flow.clone(),
+                                    next,
+                                    request_id.clone(),
+                                    id.clone(),
+                                    false,
+                                    Arc::clone(&self.worker_notify),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match launched {
+                        Ok(mut worker) => {
+                            worker.started = current.started;
+                            self.workers.push(worker);
+                        }
+                        Err(error) => {
+                            let (mut latest, version) = host::load(host).await?;
+                            if let Some(job) = latest
+                                .jobs
+                                .iter_mut()
+                                .find(|job| job.request_id == request_id)
+                            {
+                                job.finish(
+                                    "review",
+                                    &format!(
+                                        "新授权已写回，设备退出未完成：{}；请核对账号启停状态",
+                                        error.message
+                                    ),
+                                );
+                            }
+                            host::save(host, &latest, version).await?;
+                            let _ = summary::sync_from_queue(host, &latest, None, None).await;
+                        }
+                    }
+                    return Ok(());
+                }
+                job.step = "verify_refresh".into();
                 host::save(host, &queue, version).await?;
                 let verified = verification::finish(host, &id, &current.snapshot).await;
                 let (mut latest, version) = host::load(host).await?;
@@ -1430,7 +1575,7 @@ impl Manager {
             );
         } else if now().saturating_sub(current.started) > 420000 {
             let message = if job.cleanup_started {
-                "授权或 RT 验证超时，账号保持暂停，请人工核对，不会自动重试"
+                "设备退出或 RT 验证超时，账号保持暂停，请人工核对，不会自动重试"
             } else {
                 "协议登录超时，未自动重试"
             };
@@ -1444,7 +1589,7 @@ impl Manager {
             );
         } else {
             let message = if job.cleanup_started {
-                "授权进程异常结束，账号保持暂停，请核对已保存 RT 状态"
+                "设备退出进程异常结束，账号保持暂停，请核对设备与 RT 状态"
             } else {
                 "协议进程已退出，未取得有效回调"
             };
@@ -1472,7 +1617,7 @@ impl Manager {
             if job.active() {
                 if !onboarding::finish_interrupted_import(job, true) {
                     let message = if job.cleanup_started {
-                        "历史任务被中断，账号可能已暂停；请核对已保存 RT 与启停状态，不会自动重试"
+                        "历史任务被中断，账号可能已暂停；请核对设备退出、已保存 RT 与启停状态，不会自动重试"
                     } else {
                         "插件进程已重启，原生授权或启停状态可能尚未确认，请先核对账号与提交回执后手动处理"
                     };
@@ -1999,7 +2144,7 @@ async fn handle(
                 free_fallback: false,
                 automatic: false,
                 expected_revision: None,
-                logout_others: false,
+                logout_others: true,
                 cleanup_started: false,
                 new_account: false,
                 import_info: None,
@@ -2055,7 +2200,7 @@ async fn handle(
                 free_fallback: true,
                 automatic: false,
                 expected_revision: None,
-                logout_others: false,
+                logout_others: true,
                 cleanup_started: false,
                 new_account: false,
                 import_info: None,
