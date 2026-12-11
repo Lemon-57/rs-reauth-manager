@@ -14,7 +14,6 @@ const MAX_DELETE_BATCH = 100
 export function useReauthManager() {
   const importLineCount = computed(() => importText.value.split(/\r?\n/).filter(line => line.trim()).length)
   const showImport = ref(false), importText = ref(''), importError = ref('')
-  let importReadRevision = 0
   function openImport() { importText.value = ''; importError.value = ''; showImport.value = true }
   function closeImport() { if (!busy.value) { importText.value = ''; importError.value = ''; showImport.value = false } }
   async function submitImport() {
@@ -27,7 +26,6 @@ export function useReauthManager() {
     importText.value = ''
     try {
       const state = await api.importLine(line, requestId)
-      importReadRevision++
       receiveState(state)
       showImport.value = false
       notice.value = '已加入导入队列，后台将按当前并发数并行处理'
@@ -36,7 +34,7 @@ export function useReauthManager() {
     } catch (e) {
       importError.value = `${(e as Error).message}，未自动重新提交，请先核对账号与任务`
       error.value = importError.value
-      try { const state = await api.jobs(); importReadRevision++; receiveState(state) } catch { /* Read back only; never replay a submitted RT. */ }
+      try { receiveState(await api.jobs()) } catch { /* Read back only; never replay a submitted RT. */ }
     } finally {
       line = ''
       try { await readAccounts() } catch { error.value ||= '导入后列表读取未确认，请刷新核对' }
@@ -47,7 +45,8 @@ export function useReauthManager() {
   const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), selected = ref<string[]>([])
   const confirmedDeletedIds = new Set<string>()
   const accountReadState = ref<'loading' | 'partial' | 'unavailable' | 'ready'>('loading')
-  const directoryComplete = ref(false), directoryCompleting = ref(false)
+  const directoryComplete = computed(() => accountReadState.value === 'ready')
+  const directoryCompleting = ref(false), directoryWarning = ref('')
   const jobsLoaded = ref(false)
   const batchSummary = ref<BatchSummary | null>(null)
   const latestOutcomes = ref<Record<string, AccountOutcome>>({})
@@ -60,17 +59,7 @@ export function useReauthManager() {
   function applyAccounts(result: { accounts: Account[]; complete: boolean }) {
     accounts.value = result.accounts.filter(account => !confirmedDeletedIds.has(account.id))
     accountReadState.value = result.complete ? 'ready' : 'partial'
-    directoryComplete.value = result.complete
     lastAccountsRead = Date.now()
-  }
-  async function readErrorAccounts() {
-    lastAccountsRead = Date.now()
-    try {
-      applyAccounts(await api.accountErrors())
-    } catch (e) {
-      if (!accounts.value.length) accountReadState.value = 'unavailable'
-      throw e
-    }
   }
   function readFullAccounts(): Promise<void> {
     if (fullAccountsRequest) return fullAccountsRequest
@@ -78,11 +67,16 @@ export function useReauthManager() {
     lastAccountsRead = Date.now()
     fullAccountsRequest = api.accounts()
       .then(result => {
+        if (destroyed) return
+        if (!result.complete) throw new Error('未收到完整账号目录')
         applyAccounts(result)
-        readWarning.value = ''
+        directoryWarning.value = ''
       })
       .catch((e) => {
-        if (!accounts.value.length) accountReadState.value = 'unavailable'
+        if (!destroyed) {
+          if (accountReadState.value === 'loading') accountReadState.value = 'unavailable'
+          directoryWarning.value = `完整账号目录读取失败，请刷新重试：${(e as Error).message}`
+        }
         throw e
       })
       .finally(() => {
@@ -92,7 +86,10 @@ export function useReauthManager() {
     return fullAccountsRequest
   }
   async function readAccounts() {
-    await readFullAccounts()
+    if (fullAccountsRequest) {
+      try { await fullAccountsRequest } catch { /* Read again after the account change. */ }
+    }
+    if (!destroyed) await readFullAccounts()
   }
   const loginFailureIds = ref<string[]>([])
   const loginFailureDetails = ref<Record<string, LoginFailureDetail>>({})
@@ -160,7 +157,7 @@ export function useReauthManager() {
   const isAuthSuccess = (account: Account) => outcomeOf(account)?.status === 'success'
   const isAuthSuccessDisabled = (account: Account) => !account.enabled && account.status !== 'error' && isAuthSuccess(account)
   const lastUpdated = ref<number | null>(null), readWarning = ref(''), tickWarning = ref('')
-  const refreshWarning = computed(() => readWarning.value || tickWarning.value)
+  const refreshWarning = computed(() => directoryWarning.value || readWarning.value || tickWarning.value)
   const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), supplier = ref('')
   const accountFilter = ref<AccountFilter>('error')
   const authFilter = ref<AuthFilter>('all')
@@ -170,6 +167,8 @@ export function useReauthManager() {
   const concurrency = ref(6), concurrencyBusy = ref(false)
   let automationChange = 0
   let concurrencyChange = 0
+  let jobsRevision = 0
+  let jobsRequest: Promise<boolean> | null = null
   const concurrencyPresets = [1, 2, 4, 6, 8, 10, 12, 16]
   const concurrencyOptions = computed(() => {
     const values = concurrencyPresets.includes(concurrency.value)
@@ -293,11 +292,17 @@ export function useReauthManager() {
     : batchJobs.value.filter(isUnfinished).length)
   const eligibleCount = computed(() => accounts.value.filter(needsReauth).length)
   const readyToEnableCount = computed(() => accounts.value.filter(isAuthSuccessDisabled).length)
-  const rsErrorDisplay = computed(() => accountReadState.value === 'loading' ? '…' : String(eligibleCount.value))
+  const rsErrorDisplay = computed(() => {
+    if (accountReadState.value === 'unavailable') return '—'
+    return accountReadState.value === 'loading' ? '…' : String(eligibleCount.value)
+  })
   const activeDisplay = computed(() => !jobsLoaded.value ? '…' : String(active.value))
   const successDisplay = computed(() => !jobsLoaded.value ? '…' : String(success.value))
   const failedDisplay = computed(() => !jobsLoaded.value ? '…' : String(failed.value))
-  const readyToEnableDisplay = computed(() => (!directoryComplete.value || directoryCompleting.value || loading.value) ? '…' : String(readyToEnableCount.value))
+  const readyToEnableDisplay = computed(() => {
+    if (directoryComplete.value && jobsLoaded.value) return String(readyToEnableCount.value)
+    return directoryWarning.value ? '—' : '…'
+  })
   const batchProgressText = computed(() => {
     const summary = batchSummary.value
     if (!summary || summary.total <= 0) return ''
@@ -343,8 +348,9 @@ export function useReauthManager() {
   })
   const authPlaceholder = computed(() => authFilter.value === 'batch_success' ? '最近批次成功' : authFilter.value === 'batch_unfinished' ? '最近批次未完成' : '插件授权状态')
   const requiresFullDirectory = computed(() => accountFilter.value !== 'error' || authFilter.value !== 'all')
+  const directoryActionsReady = computed(() => directoryComplete.value || (accountReadState.value === 'partial' && !requiresFullDirectory.value))
   const directoryPartialWarning = computed(() => {
-    if (directoryCompleting.value && requiresFullDirectory.value)
+    if (directoryCompleting.value && !directoryComplete.value && requiresFullDirectory.value)
       return '正在补全完整账号列表，当前仅显示已加载部分…'
     return ''
   })
@@ -387,30 +393,37 @@ export function useReauthManager() {
   const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
   const accountEmptyText = computed(() => {
     if (loading.value) return '正在读取账号'
-    if (directoryCompleting.value) return '正在补全账号列表'
-    if (!directoryComplete.value && accountReadState.value === 'partial') return '异常账号列表已读取，完整列表正在补全'
-    if (accountReadState.value === 'unavailable') return '账号列表读取失败，请手动刷新'
+    if (!directoryComplete.value && directoryCompleting.value) return '正在补全账号列表'
+    if (!directoryActionsReady.value) return '账号目录读取失败，请刷新重试'
     return '没有匹配的 OAuth 账号'
   })
   const pageCandidates = computed(() => visible.value)
-  const pageSelected = computed(() => !!pageCandidates.value.length && pageCandidates.value.every(a => selected.value.includes(a.id)))
-  const pageIndeterminate = computed(() => !pageSelected.value && pageCandidates.value.some(a => selected.value.includes(a.id)))
-  const allSelected = computed(() => !!filtered.value.length && filtered.value.every(a => selected.value.includes(a.id)))
-  const allIndeterminate = computed(() => !allSelected.value && filtered.value.some(a => selected.value.includes(a.id)))
-  const chosen = computed(() => accounts.value.filter(a => selected.value.includes(a.id)))
+  const selectedIds = computed(() => new Set(selected.value))
+  const pageSelected = computed(() => !!pageCandidates.value.length && pageCandidates.value.every(a => selectedIds.value.has(a.id)))
+  const pageIndeterminate = computed(() => !pageSelected.value && pageCandidates.value.some(a => selectedIds.value.has(a.id)))
+  const allSelected = computed(() => !!filtered.value.length && filtered.value.every(a => selectedIds.value.has(a.id)))
+  const allIndeterminate = computed(() => !allSelected.value && filtered.value.some(a => selectedIds.value.has(a.id)))
+  const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id)))
   const reauthChosen = computed(() => chosen.value.filter(ready))
   const enableChosen = computed(() => chosen.value.filter(enableable))
   const enableTargets = computed(() => enableChosen.value.slice(0, MAX_ENABLE_BATCH))
   watch([search, plan, supplier, accountFilter, authFilter, pageSize], () => page.value = 1)
   watch(() => filtered.value.length, n => { page.value = Math.min(page.value, Math.max(1, Math.ceil(n / pageSize.value))) })
-  function selectOne(id: string, checked: boolean) { selected.value = checked ? [...new Set([...selected.value, id])] : selected.value.filter(v => v !== id) }
-  function selectPage(checked: boolean) { for (const a of pageCandidates.value) selectOne(a.id, checked) }
-  function selectAll(checked: boolean) {
-    const ids = new Set(filtered.value.map(a => a.id))
-    selected.value = checked ? [...new Set([...selected.value, ...ids])] : selected.value.filter(id => !ids.has(id))
+  function updateSelection(ids: string[], checked: boolean) {
+    if (busy.value || !directoryActionsReady.value) return
+    const next = new Set(selectedIds.value)
+    for (const id of ids) {
+      if (checked) next.add(id)
+      else next.delete(id)
+    }
+    selected.value = [...next]
   }
+  function selectOne(id: string, checked: boolean) { updateSelection([id], checked) }
+  function selectPage(checked: boolean) { updateSelection(pageCandidates.value.map(account => account.id), checked) }
+  function selectAll(checked: boolean) { updateSelection(filtered.value.map(account => account.id), checked) }
   function receiveJobs(next: Job[]) {
-    const changed = next.some(j => !isActive(j) && jobs.value.some(old => old.requestId === j.requestId && isActive(old)))
+    const activeIds = new Set(jobs.value.filter(isActive).map(job => job.requestId))
+    const changed = next.some(job => !isActive(job) && activeIds.has(job.requestId))
     jobs.value = next
     jobsLoaded.value = true
     lastUpdated.value = Date.now()
@@ -422,13 +435,33 @@ export function useReauthManager() {
     }
     return changed
   }
-  function receiveState(state: JobsState) {
+  function receiveState(state: JobsState, updateConcurrency = true) {
+    jobsRevision++
     if (state.loginFailures !== undefined) loginFailureIds.value = state.loginFailures
     if (state.loginFailureDetails !== undefined) loginFailureDetails.value = state.loginFailureDetails
     if (state.batchSummary !== undefined) batchSummary.value = state.batchSummary
     if (state.latestOutcomes !== undefined) latestOutcomes.value = state.latestOutcomes
-    if (state.concurrency !== undefined && !concurrencyBusy.value) concurrency.value = state.concurrency
+    if (updateConcurrency && state.concurrency !== undefined && !concurrencyBusy.value) concurrency.value = state.concurrency
     return receiveJobs(state.jobs)
+  }
+  function readJobStatus(): Promise<boolean> {
+    if (jobsRequest) return jobsRequest
+    const revision = jobsRevision
+    const settingChange = automationChange
+    const currentConcurrencyChange = concurrencyChange
+    jobsRequest = api.jobs().then(state => {
+      if (destroyed || busy.value || revision !== jobsRevision) return false
+      if (state.automation && !automationBusy.value && settingChange === automationChange) {
+        automationEnabled.value = state.automation.enabled
+        automationLoaded.value = true
+      }
+      readWarning.value = ''
+      return receiveState(state, currentConcurrencyChange === concurrencyChange)
+    }).catch(e => {
+      if (!destroyed && revision === jobsRevision) readWarning.value = `授权状态读取失败，正在重试：${(e as Error).message}`
+      return false
+    }).finally(() => { jobsRequest = null })
+    return jobsRequest
   }
   function showResults(value: 'error' | 'queue' | 'batch_success' | 'batch_unfinished' | 'auth_success_disabled' | 'success' | 'failed') {
     search.value = ''; plan.value = 'all'; supplier.value = ''; page.value = 1
@@ -441,39 +474,29 @@ export function useReauthManager() {
     authFilter.value = value === 'success' ? 'batch_success' : value === 'failed' ? 'batch_unfinished' : value
   }
   async function loadInitial() {
-    loading.value = true; error.value = ''
-    if (!accounts.value.length) accountReadState.value = 'loading'
-    const settingChange = automationChange
-    const importRevision = importReadRevision
-    const results = await Promise.allSettled([
-      api.jobs().then(state => {
-        if (state.automation && !automationBusy.value && settingChange === automationChange) { automationEnabled.value = state.automation.enabled; automationLoaded.value = true }
-        if (importRevision === importReadRevision) receiveState(state)
-      }),
-      readErrorAccounts(),
-    ])
-    for (const result of results) if (result.status === 'rejected') error.value ||= (result.reason as Error).message
-    loading.value = false
-    void readFullAccounts().catch(e => { readWarning.value = `完整账号列表补全失败，当前仅显示异常账号：${(e as Error).message}` })
+    loading.value = true
+    void readJobStatus().finally(() => schedulePoll())
+    try {
+      const result = await api.accountErrors()
+      if (!destroyed && !directoryComplete.value) applyAccounts(result)
+    } catch {
+      // The full read can still populate the list if the error-only read fails.
+    } finally {
+      loading.value = false
+    }
+    if (!destroyed) void readFullAccounts().catch(() => { /* Directory warning is set by the reader. */ })
   }
   async function load() {
-    if (loading.value || directoryCompleting.value) return
-    loading.value = true; error.value = ''
-    if (!accounts.value.length) accountReadState.value = 'loading'
-    const settingChange = automationChange
-    const importRevision = importReadRevision
-    const results = await Promise.allSettled([
-      api.jobs().then(state => {
-        if (state.automation && !automationBusy.value && settingChange === automationChange) { automationEnabled.value = state.automation.enabled; automationLoaded.value = true }
-        if (importRevision === importReadRevision) receiveState(state)
-      }),
-      readAccounts(),
-    ])
-    for (const result of results) if (result.status === 'rejected') error.value ||= (result.reason as Error).message
-    loading.value = false
+    if (destroyed || busy.value || loading.value || directoryCompleting.value) return
+    loading.value = true
+    error.value = ''
+    const status = readJobStatus()
+    try { await readFullAccounts() } catch { /* Directory warning is set by the reader. */ }
+    finally { loading.value = false }
+    await status
   }
   async function deleteSelected() {
-    if (destroyed || busy.value || !chosen.value.length) return
+    if (destroyed || busy.value || !directoryActionsReady.value || !chosen.value.length) return
     const ids = [...new Set(chosen.value.map(account => account.id))]
     const batchCount = Math.ceil(ids.length / MAX_DELETE_BATCH)
     let confirmedCount = 0
@@ -499,9 +522,6 @@ export function useReauthManager() {
       error.value = `已确认删除 ${confirmedCount} 个账号，第 ${failedBatch}/${batchCount} 批失败：${(e as Error).message}，请核对当前列表，未自动重复删除或继续提交`
     } finally {
       try {
-        if (!destroyed && fullAccountsRequest) {
-          try { await fullAccountsRequest } catch { /* The next read will refresh the directory. */ }
-        }
         if (!destroyed) {
           await readAccounts()
           const currentIds = directoryComplete.value ? new Set(accounts.value.map(account => account.id)) : null
@@ -518,7 +538,7 @@ export function useReauthManager() {
     }
   }
   function openEnableConfirm() {
-    if (busy.value || !enableTargets.value.length) return
+    if (busy.value || !directoryActionsReady.value || !enableTargets.value.length) return
     error.value = ''
     showEnableConfirm.value = true
   }
@@ -526,7 +546,7 @@ export function useReauthManager() {
     if (!busy.value) showEnableConfirm.value = false
   }
   async function confirmEnableSelected() {
-    if (busy.value || !enableTargets.value.length) return
+    if (busy.value || !directoryActionsReady.value || !enableTargets.value.length) return
     const ids = enableTargets.value.map(a => a.id)
     const remaining = Math.max(0, enableChosen.value.length - ids.length)
     busy.value = true; enabling.value = true; error.value = ''; notice.value = ''
@@ -553,7 +573,7 @@ export function useReauthManager() {
     }
   }
   async function submit(rows: Account[]) {
-    if (busy.value) return
+    if (busy.value || !directoryActionsReady.value) return
     const requested = new Set(rows.map(a => a.id))
     const accountIds = accounts.value.filter(a => requested.has(a.id) && ready(a)).map(a => a.id)
     if (!accountIds.length) return
@@ -585,29 +605,23 @@ export function useReauthManager() {
     polling = true
     try {
       if (!busy.value && !automationBusy.value) {
-        const settingChange = automationChange
-        const currentConcurrencyChange = concurrencyChange
-        const importRevision = importReadRevision
         // Progress is a separate request: a conflict or a slow tick must never block reads.
         if (active.value && !ticking) {
           ticking = true
-          void api.tick().catch(e => { if (!destroyed) tickWarning.value = (e as Error).message }).finally(() => { ticking = false })
+          void api.tick().then(() => { tickWarning.value = '' })
+            .catch(e => { if (!destroyed) tickWarning.value = (e as Error).message })
+            .finally(() => { ticking = false })
         }
-        const state = await api.jobs()
-        if (state.automation && !automationBusy.value && settingChange === automationChange) automationEnabled.value = state.automation.enabled
-        if (state.concurrency !== undefined && !concurrencyBusy.value && currentConcurrencyChange === concurrencyChange) concurrency.value = state.concurrency
-        const ended = importRevision === importReadRevision ? receiveState(state) : false
-        const accountsDue = Date.now() - lastAccountsRead >= accountRefreshInterval
-        if (ended || accountsDue) {
-          if (ended && fullAccountsRequest) {
-            try { await fullAccountsRequest } catch { /* The next refresh below records the error. */ }
-          }
-          await readFullAccounts()
+        const ended = await readJobStatus()
+        if (destroyed || busy.value) return
+        const accountsDue = !loading.value && Date.now() - lastAccountsRead >= accountRefreshInterval
+        if (ended) {
+          void readAccounts().catch(() => { /* Directory warning is set by the reader. */ })
+        } else if (accountsDue) {
+          void readFullAccounts().catch(() => { /* Directory warning is set by the reader. */ })
         }
-        readWarning.value = ''; tickWarning.value = ''
       }
-    } catch (e) { readWarning.value = `状态读取失败，正在重试：${(e as Error).message}` }
-    finally { polling = false; schedulePoll() }
+    } finally { polling = false; schedulePoll() }
   }
   function onVisibilityChange() {
     if (destroyed) return
@@ -620,10 +634,9 @@ export function useReauthManager() {
     timer = undefined
     void poll()
   }
-  onMounted(async () => {
+  onMounted(() => {
     if (hasDocument) document.addEventListener('visibilitychange', onVisibilityChange)
-    await loadInitial()
-    if (!pageHidden()) await poll()
+    void loadInitial()
   })
   onUnmounted(() => {
     importText.value = ''
@@ -631,5 +644,5 @@ export function useReauthManager() {
     clearTimeout(timer)
     if (hasDocument) document.removeEventListener('visibilitychange', onVisibilityChange)
   })
-  return { lastUpdated, refreshWarning, directoryPartialWarning, batchProgressText, batchSummary, latestOutcomes, jobsLoaded, directoryComplete, importLineCount, importsByResult, importView, importsActive, showImport, importText, importError, openImport, closeImport, submitImport, automationEnabled, automationBusy, automationLoaded, setAutomation, concurrency, concurrencyBusy, concurrencyOptions, concurrencySelection, setConcurrency, accounts, jobs, selected, loading, busy, deleting, enabling, showEnableConfirm, notice, error, search, plan, accountFilter, authFilter, accountStatusOptions, authStatusOptions, accountSelection, authSelection, authPlaceholder, page, pageSize, jobOf, resultOf, outcomeOf, ready, enableable, active, success, failed, eligibleCount, readyToEnableCount, rsErrorDisplay, activeDisplay, successDisplay, failedDisplay, readyToEnableDisplay, planOptions, supplier, supplierOptions, loginFailed, failureOf, failureLabel, failureMessage, filtered, visible, accountEmptyText, directoryCompleting, pageCandidates, pageSelected, pageIndeterminate, allSelected, allIndeterminate, chosen, reauthChosen, enableChosen, enableTargets, selectOne, selectPage, selectAll, showResults, load, submit, cancel, deleteSelected, openEnableConfirm, closeEnableConfirm, confirmEnableSelected, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, canFreeFallback, submitFreeFallback }
+  return { lastUpdated, refreshWarning, directoryPartialWarning, directoryActionsReady, batchProgressText, batchSummary, latestOutcomes, jobsLoaded, directoryComplete, importLineCount, importsByResult, importView, importsActive, showImport, importText, importError, openImport, closeImport, submitImport, automationEnabled, automationBusy, automationLoaded, setAutomation, concurrency, concurrencyBusy, concurrencyOptions, concurrencySelection, setConcurrency, accounts, jobs, selected, selectedIds, loading, busy, deleting, enabling, showEnableConfirm, notice, error, search, plan, accountFilter, authFilter, accountStatusOptions, authStatusOptions, accountSelection, authSelection, authPlaceholder, page, pageSize, jobOf, resultOf, outcomeOf, ready, enableable, active, success, failed, eligibleCount, readyToEnableCount, rsErrorDisplay, activeDisplay, successDisplay, failedDisplay, readyToEnableDisplay, planOptions, supplier, supplierOptions, loginFailed, failureOf, failureLabel, failureMessage, filtered, visible, accountEmptyText, directoryCompleting, pageCandidates, pageSelected, pageIndeterminate, allSelected, allIndeterminate, chosen, reauthChosen, enableChosen, enableTargets, selectOne, selectPage, selectAll, showResults, load, submit, cancel, deleteSelected, openEnableConfirm, closeEnableConfirm, confirmEnableSelected, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, canFreeFallback, submitFreeFallback }
 }

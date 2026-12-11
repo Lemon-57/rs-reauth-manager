@@ -36,7 +36,8 @@ const DIRECTORY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(
 const AUTOMATIC_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const AUTOMATIC_SCAN_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const DIRECTORY_PAGE_SIZE: usize = 100;
-const ERROR_DIRECTORY_PAGE_SIZE: usize = 200;
+const LARGE_DIRECTORY_PAGE_SIZE: usize = 200;
+const MAX_DIRECTORY_PAGES: usize = 100;
 
 #[derive(Clone, Default)]
 struct DirectoryCache {
@@ -57,8 +58,8 @@ impl DirectoryCache {
     where
         F: std::future::Future<Output = Result<Vec<Value>, PluginFault>>,
     {
-        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let mut state = self.state.lock().await;
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         if let Some((loaded_at, cached_generation, accounts)) = state.as_ref()
             && *cached_generation == generation
             && loaded_at.elapsed() < DIRECTORY_CACHE_TTL
@@ -812,36 +813,34 @@ async fn paged_directory(
 ) -> Result<Vec<Value>, PluginFault> {
     let mut accounts = vec![];
     let mut seen = std::collections::BTreeSet::new();
-    for page in 1..=100u16 {
+    let mut expected_total = None;
+    for page in 1..=MAX_DIRECTORY_PAGES as u16 {
         let page_text = page.to_string();
         let page_size_text = page_size.to_string();
-        let path = if let Some(status) = status {
-            query(
-                "/api/admin/accounts",
-                &[
-                    ("provider", "openai"),
-                    ("status", status),
-                    ("page", &page_text),
-                    ("pageSize", &page_size_text),
-                ],
-            )
-        } else {
-            query(
-                "/api/admin/accounts",
-                &[
-                    ("provider", "openai"),
-                    ("page", &page_text),
-                    ("pageSize", &page_size_text),
-                ],
-            )
-        };
-        let data = admin(host, "GET", &path, None).await?;
+        let mut params = vec![
+            ("provider", "openai"),
+            ("page", page_text.as_str()),
+            ("pageSize", page_size_text.as_str()),
+        ];
+        if let Some(status) = status {
+            params.push(("status", status));
+        }
+        let data = admin(host, "GET", &query("/api/admin/accounts", &params), None).await?;
         let items = data["items"]
             .as_array()
             .ok_or_else(|| fault("账号列表格式无效"))?;
         if items.len() > page_size {
             return Err(fault("账号分页大小无效"));
         }
+        let total = validate_directory_page(
+            &data,
+            items,
+            usize::from(page),
+            page_size,
+            expected_total,
+            accounts.len(),
+        )?;
+        expected_total = total;
         for a in items {
             let id = a["id"]
                 .as_str()
@@ -852,15 +851,61 @@ async fn paged_directory(
             }
             accounts.push(a.clone());
         }
-        if items.len() < page_size {
+        if expected_total.map_or(items.len() < page_size, |total| accounts.len() == total) {
             return Ok(accounts);
         }
     }
     Err(fault("账号超过本次读取上限"))
 }
 
+fn validate_directory_page(
+    data: &Value,
+    items: &[Value],
+    page: usize,
+    page_size: usize,
+    expected_total: Option<usize>,
+    account_count: usize,
+) -> Result<Option<usize>, PluginFault> {
+    let total = data
+        .get("page")
+        .map(|metadata| {
+            let total = metadata["total"]
+                .as_u64()
+                .and_then(|total| usize::try_from(total).ok())
+                .ok_or_else(|| fault("账号分页总数无效"))?;
+            if metadata.get("page").is_some_and(|value| value != page)
+                || metadata
+                    .get("pageSize")
+                    .is_some_and(|value| value != page_size)
+            {
+                return Err(fault("账号分页位置无效"));
+            }
+            Ok(total)
+        })
+        .transpose()?;
+    if page > 1 && total != expected_total {
+        return Err(fault("读取期间账号总数发生变化，请刷新账号列表"));
+    }
+    let validated_total = if page == 1 { total } else { expected_total };
+    if let Some(total) = validated_total {
+        if total > page_size.saturating_mul(MAX_DIRECTORY_PAGES) {
+            return Err(fault("账号超过本次读取上限"));
+        }
+        let remaining = total.saturating_sub(account_count);
+        if items.len() != remaining.min(page_size) {
+            return Err(fault("账号分页与总数不符，请刷新账号列表"));
+        }
+    }
+    Ok(validated_total)
+}
+
 async fn directory_uncached(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
-    paged_directory(host, None, DIRECTORY_PAGE_SIZE).await
+    match paged_directory(host, None, LARGE_DIRECTORY_PAGE_SIZE).await {
+        Err(error) if error.message == host::ADMIN_RESPONSE_TOO_LARGE => {
+            paged_directory(host, None, DIRECTORY_PAGE_SIZE).await
+        }
+        result => result,
+    }
 }
 
 fn account_email_matches(account: &Value, email: &str) -> bool {
@@ -913,14 +958,17 @@ async fn accounts_by_email(host: &HostClient, email: &str) -> Result<Vec<Value>,
 fn account_row(a: &Value, groups: Vec<Value>) -> Value {
     json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups,"supplier":a["supplier"],"manualExpiresAt":a["manualExpiresAt"],"manualExpiresAtDisplay":a["manualExpiresAtDisplay"],"usage":{"lastUsedAt":a["usage"]["lastUsedAt"],"lastUsedAtDisplay":a["usage"]["lastUsedAtDisplay"],"lastUsedAtFullDisplay":a["usage"]["lastUsedAtFullDisplay"]}})
 }
-async fn rows_from_accounts(
-    host: &HostClient,
+fn rows_from_accounts(
     accounts: &[Value],
+    queue: &Queue,
     complete: bool,
 ) -> Result<Value, PluginFault> {
-    let (queue, _) = host::load(host).await?;
+    let timestamp = now();
     let mut rows = vec![];
-    for a in accounts.iter().filter(|a| eligible(a)) {
+    for a in accounts
+        .iter()
+        .filter(|a| eligible(a) && (complete || a["status"] == "error"))
+    {
         let groups = a["groups"]
             .as_array()
             .ok_or_else(|| fault("账号分组格式无效"))?
@@ -933,22 +981,21 @@ async fn rows_from_accounts(
             )
             .collect::<Result<Vec<_>, _>>()?;
         let mut row = account_row(a, groups);
-        row["automaticStatus"] = automatic::status(a, &queue, now()).unwrap_or(Value::Null);
+        row["automaticStatus"] = automatic::status(a, queue, timestamp).unwrap_or(Value::Null);
         rows.push(row);
     }
     Ok(json!({"accounts":rows,"complete":complete}))
 }
-async fn rows(host: &HostClient, cache: &DirectoryCache) -> Result<Value, PluginFault> {
-    let accounts = cache.get(host).await?;
-    rows_from_accounts(host, accounts.as_ref(), true).await
+async fn rows(host: HostClient, cache: DirectoryCache) -> Result<Value, PluginFault> {
+    let (accounts, (queue, _)) = tokio::try_join!(cache.get(&host), host::load(&host))?;
+    rows_from_accounts(accounts.as_ref(), &queue, true)
 }
-async fn error_rows(host: &HostClient) -> Result<Value, PluginFault> {
-    let accounts = paged_directory(host, Some("error"), ERROR_DIRECTORY_PAGE_SIZE).await?;
-    let accounts = accounts
-        .into_iter()
-        .filter(|account| account["status"] == "error")
-        .collect::<Vec<_>>();
-    rows_from_accounts(host, &accounts, false).await
+async fn error_rows(host: HostClient) -> Result<Value, PluginFault> {
+    let (accounts, (queue, _)) = tokio::try_join!(
+        paged_directory(&host, Some("error"), LARGE_DIRECTORY_PAGE_SIZE),
+        host::load(&host),
+    )?;
+    rows_from_accounts(&accounts, &queue, false)
 }
 fn protocol_error(code: &str) -> &'static str {
     match code {
@@ -1899,15 +1946,18 @@ pub(crate) async fn queue_payload(
     default_concurrency: usize,
 ) -> Result<Value, PluginFault> {
     let mut value = serde_json::to_value(queue).map_err(|_| fault("任务编码失败"))?;
-    let summary_view = match view {
-        Some(view) => view,
-        None => summary::read_view(host, queue)
-            .await
-            .unwrap_or_else(|_| summary::build_view(&summary::SummaryState::default(), queue)),
-    };
-    let concurrency = control::concurrency(host, default_concurrency)
-        .await
-        .unwrap_or(default_concurrency);
+    let (summary_view, concurrency) = tokio::join!(
+        async {
+            match view {
+                Some(view) => view,
+                None => summary::read_view(host, queue).await.unwrap_or_else(|_| {
+                    summary::build_view(&summary::SummaryState::default(), queue)
+                }),
+            }
+        },
+        control::concurrency(host, default_concurrency),
+    );
+    let concurrency = concurrency.unwrap_or(default_concurrency);
     if let Some(object) = value.as_object_mut() {
         if let Some(batch) = summary_view.batch_summary {
             object.insert(
@@ -1946,8 +1996,8 @@ async fn handle(
             return Err(fault("查询不能包含正文"));
         }
         return match call.request.path.as_str() {
-            "api/accounts" => rows(&call.host, &manager.directory_cache).await,
-            "api/accounts-errors" => error_rows(&call.host).await,
+            "api/accounts" => rows(call.host.clone(), manager.directory_cache.clone()).await,
+            "api/accounts-errors" => error_rows(call.host.clone()).await,
             "api/jobs" => {
                 let (queue, _) = host::load(&call.host).await?;
                 queue_payload(&call.host, &queue, None, manager.default_concurrency).await
@@ -2340,13 +2390,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && call.payload.is_empty()
                     && call.request.query.is_empty()
                 {
-                    rows(&call.host, &directory_cache).await
+                    rows(call.host.clone(), directory_cache.clone()).await
                 } else if call.request.path == "api/accounts-errors"
                     && call.request.method == "GET"
                     && call.payload.is_empty()
                     && call.request.query.is_empty()
                 {
-                    error_rows(&call.host).await
+                    error_rows(call.host.clone()).await
                 } else if call.request.path == "api/tick" {
                     // Browser requests may be cancelled when a frame closes. Native
                     // operations belong to the independent maintenance lifecycle.
@@ -2767,6 +2817,76 @@ mod tests {
             &json!({"id":"b","email":"other@example.com"}),
             "user@example.com"
         ));
+    }
+
+    #[test]
+    fn directory_page_totals_and_positions_must_remain_consistent() {
+        let first_items = (0..LARGE_DIRECTORY_PAGE_SIZE)
+            .map(|index| json!({"id":format!("account-{index}")}))
+            .collect::<Vec<_>>();
+        let first = json!({"page":{"page":1,"pageSize":200,"total":250}});
+        assert_eq!(
+            validate_directory_page(
+                &first,
+                &first_items,
+                1,
+                LARGE_DIRECTORY_PAGE_SIZE,
+                None,
+                0,
+            )
+            .unwrap(),
+            Some(250)
+        );
+
+        let second_items = (200..250)
+            .map(|index| json!({"id":format!("account-{index}")}))
+            .collect::<Vec<_>>();
+        let second = json!({"page":{"page":2,"pageSize":200,"total":250}});
+        assert_eq!(
+            validate_directory_page(
+                &second,
+                &second_items,
+                2,
+                LARGE_DIRECTORY_PAGE_SIZE,
+                Some(250),
+                first_items.len(),
+            )
+            .unwrap(),
+            Some(250)
+        );
+
+        let changed_total = json!({"page":{"page":2,"pageSize":200,"total":251}});
+        assert!(validate_directory_page(
+            &changed_total,
+            &second_items,
+            2,
+            LARGE_DIRECTORY_PAGE_SIZE,
+            Some(250),
+            first_items.len(),
+        )
+        .is_err());
+
+        let wrong_page = json!({"page":{"page":3,"pageSize":200,"total":250}});
+        assert!(validate_directory_page(
+            &wrong_page,
+            &second_items,
+            2,
+            LARGE_DIRECTORY_PAGE_SIZE,
+            Some(250),
+            first_items.len(),
+        )
+        .is_err());
+
+        let short_page = &second_items[..second_items.len() - 1];
+        assert!(validate_directory_page(
+            &second,
+            short_page,
+            2,
+            LARGE_DIRECTORY_PAGE_SIZE,
+            Some(250),
+            first_items.len(),
+        )
+        .is_err());
     }
 
     #[tokio::test]

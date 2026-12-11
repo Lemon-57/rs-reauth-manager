@@ -10,6 +10,8 @@ use gateway_plugin_sdk::{
 };
 use serde_json::{Value, json};
 
+pub(crate) const ADMIN_RESPONSE_TOO_LARGE: &str = "宿主响应过大";
+
 pub fn fault(message: &str) -> PluginFault {
     PluginFault::new(ErrorCode::Rejected, message)
 }
@@ -186,7 +188,7 @@ pub(crate) async fn admin_http(
         if let HttpFrame::Data(chunk) = frame {
             if bytes.len() + chunk.len() > 2097152 {
                 reply.body.close().await?;
-                return Err(fault("宿主响应过大"));
+                return Err(fault(ADMIN_RESPONSE_TOO_LARGE));
             }
             bytes.extend(chunk);
         }
